@@ -22,9 +22,10 @@ the official migrations, tests the project before and after, and shows which fai
 </p>
 
 1. **Spot.** Compares your `toolchain:` pin with the latest Blood release. If they match, it stops.
-2. **Baseline.** Runs `blood check` and `blood test` on the version you use now.
-3. **Upgrade.** Runs `blood pkg update`, `blood rewrite --to` and `blood lint --fix` with the new version.
-4. **Compare.** Checks and tests again, then sorts failures into new, already there, fixed and not judged.
+2. **Baseline.** Runs `blood pkg fetch`, `blood check` and `blood test` on the version you use now.
+3. **Upgrade.** Runs `blood pkg update`, `blood pkg fetch`, `blood rewrite --to` and `blood lint --fix` with the new version.
+4. **Compare.** Checks and tests again, then sorts failures into new, already there, fixed and not judged. If the old
+   version could not load the packages, nothing can be compared: failures are not judged, and the results say why.
 5. **PR.** Opens one pull request with the changes and what is left to do by hand. *Coming with the GitHub Action.*
 
 It works on a copy, so your checkout is never changed. It never merges anything.

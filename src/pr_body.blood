@@ -41,6 +41,15 @@ priv fn report_body(report: Report, blocks: bool) -> str {
     }
     parts.push(move table)
 
+    if !report.no_baseline.is_empty() {
+        parts.push("### No baseline")
+        parts.push(
+            "There is no usable result from Blood ${report.from} to compare with, so failures after the upgrade are not judged:",
+        )
+        // Shown even without `blocks`: it is short.
+        parts.push(report_fence(report_line(report.no_baseline)))
+    }
+
     if report.pin_held {
         parts.push("### The pin is not on ${report.to}")
         parts.push(
@@ -109,7 +118,7 @@ priv fn report_body(report: Report, blocks: bool) -> str {
         parts.push(report_block(steps, failed_steps, blocks))
     }
 
-    if report_compared_whole(report, "check", false) && report_failed_both(report, "check") {
+    if report_compared_whole(report, "check", false) && report_failed_both(report, "check") && !report_unjudged(report, "check") {
         parts.push(
             "blood check failed with both compilers and is compared as a whole, so new problems may be hidden among the old ones.",
         )
@@ -153,8 +162,10 @@ priv fn report_compared_whole(report: Report, command: str, needs_note: bool) ->
     false
 }
 
-/// The command exited with a failure both before and after the upgrade.
+/// The command exited with a failure both before and after the upgrade. Without a baseline the
+/// old failure says nothing about the code, so it doesn't count.
 priv fn report_failed_both(report: Report, command: str) -> bool {
+    if !report.no_baseline.is_empty() { return false }
     let before = false
     let after = false
     for c in report.commands {
@@ -165,6 +176,14 @@ priv fn report_failed_both(report: Report, command: str) -> bool {
         if c.phase == .After { after = true }
     }
     before && after
+}
+
+/// The whole command is listed as not judged, so none of its failures counts as an old one.
+priv fn report_unjudged(report: Report, command: str) -> bool {
+    for f in report.failures.not_judged {
+        if f.command == command && f.test_name is .None { return true }
+    }
+    false
 }
 
 /// Adds a heading with the count and one block, or nothing for an empty list.

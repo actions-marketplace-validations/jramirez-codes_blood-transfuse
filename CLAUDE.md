@@ -35,10 +35,12 @@ Action only downloads its prebuilt binary and runs it.
    successfully, changing nothing, if the project is already on it.
 2. Download both compilers (`blood-X.Y.Z-linux-x86_64.tar.gz` or `-linux-arm64`) and check them
    against the release's `SHA256SUMS.txt`. Refuse on a mismatch. Refuse unsafe archive members.
-3. Baseline with the old compiler: `blood check`, `blood test`.
-4. With the new compiler, in this order: `blood pkg update`,
+3. Baseline with the old compiler: `blood pkg fetch`, `blood check`, `blood test`. If the fetch failed
+   or a command stopped at loading packages, there is no baseline: later failures are "not judged".
+4. With the new compiler, in this order: `blood pkg update`, `blood pkg fetch`,
    `blood rewrite --to NEW --from OLD --apply --allow-dirty`, `blood lint --fix`.
-5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed.
+5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed. What failed
+   before and now stops at loading packages is "not judged".
    A timeout or a tool that could not run is "not judged", never a pass.
 6. Write a patch, a JSON report and a PR body.
 
@@ -46,6 +48,10 @@ Action only downloads its prebuilt binary and runs it.
 - Set `BLOOD_TOOLCHAIN=local` and `BLOOD_TOOLCHAIN_AUTO=0`, so the compiler that was started is
   the one that runs. Without it, a new compiler refuses pins below its minimum.
 - `blood pkg update` goes before `blood rewrite`: stale lock refs make the rewrite fail.
+- With an empty HOME, `blood check` and `blood test` can stop at package.lock before looking at the
+  code. `blood pkg fetch` downloads the packages. Without a package.lock it exits with 1 and
+  "pkg: manifest missing: package.lock", which is fine. In a member of a workspace it names the lock
+  file of the workspace's root, such as "../package.lock".
 - `blood rewrite --to` bumps the `toolchain:` pin itself, but holds it if a step was deferred or
   skipped. `--apply` needs a clean Git tree unless `--allow-dirty` is given.
 - `blood rewrite` does not run on Windows. Blood needs Clang 16+ on Linux.

@@ -1,0 +1,134 @@
+namespace transfuse
+
+const BASELINE_RECEIPT: str = "package.lock: bsqlite (blake3:...): missing or invalid package provenance receipt for bsqlite; run blood pkg fetch"
+
+const BASELINE_ARROW: str = "official dependency arrow path cannot be verified against repository workspace.blood; run blood pkg fetch"
+
+const BASELINE_PIN: str = "package.lock: `image` exceeds its package.blood edge: the ref pin (expected refs/tags/v0.0.25 for toolchain 0.0.25; run blood pkg update)"
+
+const BASELINE_CODE_ERROR: str = "[check] rejected type_mismatch: expected ...\n --> app.blood:2:21\n  |\n2 | pub fn f() -> u64 { \"x\" }\nerror: 1 definition(s) refused"
+
+priv fn baseline_good() -> Ran {
+    judge_exit(0, "", "")
+}
+
+priv fn baseline_passing() -> Ran {
+    judge_suite([judge_pass("a")])
+}
+
+priv fn baseline_refused_request(why: str) -> Ran {
+    let quoted = std.json.encode(why.clone())
+    judge_exit(2, "{\"choices\":[],\"exclusions\":[],\"refusals\":[{\"name\":\"request\",\"why\":$quoted}],\"picked\":0,\"passed\":0,\"failed\":0,\"skipped\":0,\"refused\":1,\"omitted\":0,\"exit_code\":2}", "")
+}
+
+/// Checks the sentence a message gives from `check` and from both ways `test` can say it.
+priv fn baseline_expect(message: str) {
+    let good = baseline_good()
+    let checked = judge_exit(1, "", "error: $message\n")
+    let from_check: Option<str> = .Some("blood check with Blood 0.0.25 stopped before the code: $message")
+    assert no_baseline("0.0.25", good, checked, baseline_passing()) == from_check
+    let from_test: Option<str> = .Some("blood test with Blood 0.0.25 stopped before the code: $message")
+    assert no_baseline("0.0.25", good, good, baseline_refused_request(message)) == from_test
+    assert no_baseline("0.0.25", good, good, judge_exit(2, "", "error: $message\n")) == from_test
+}
+
+priv fn baseline_fetched(fetch: Ran) -> Option<str> {
+    no_baseline("0.0.25", fetch, baseline_good(), baseline_passing())
+}
+
+/// Whether fetch ending like this gives this end of the sentence.
+priv fn baseline_fetch_says(fetch: Ran, end: str) -> bool {
+    let expected: Option<str> = .Some("blood pkg fetch with Blood 0.0.25 $end")
+    baseline_fetched(fetch) == expected
+}
+
+test "baseline: a missing provenance receipt" {
+    baseline_expect(BASELINE_RECEIPT)
+}
+
+test "baseline: a dependency path that cannot be verified" {
+    baseline_expect(BASELINE_ARROW)
+}
+
+test "baseline: a ref pin beyond its edge" {
+    baseline_expect(BASELINE_PIN)
+    let fetch = judge_exit(1, "", "pkg: $BASELINE_PIN\n")
+    assert baseline_fetch_says(fetch, "failed: $BASELINE_PIN")
+}
+
+test "baseline: all fine" {
+    assert no_baseline("0.0.25", baseline_good(), baseline_good(), baseline_passing()) is .None
+}
+
+test "baseline: each way fetch can end" {
+    assert baseline_fetch_says(judge_ran(.TimedOut, "", ""), "timed out")
+    assert baseline_fetch_says(judge_ran(.Signalled(9), "", ""), "was stopped by signal 9")
+    assert baseline_fetch_says(judge_ran(.CouldNotRun("no such file"), "", ""), "could not run: no such file")
+    assert baseline_fetch_says(judge_exit(1, "", "note\nerror: no network\n"), "failed: no network")
+    assert baseline_fetch_says(judge_exit(1, "out", "\n  broken \nmore"), "failed: broken")
+    assert baseline_fetch_says(judge_exit(1, "\nfrom stdout\n", ""), "failed: from stdout")
+    assert baseline_fetch_says(judge_exit(3, "", ""), "failed: exit code 3")
+}
+
+test "baseline: a missing package.lock is nothing to fetch" {
+    let fetch = judge_exit(1, "", "pkg: manifest missing: package.lock\n")
+    assert nothing_to_fetch(fetch)
+    assert baseline_fetched(fetch) is .None
+    let message = "package.lock: external dependency 'semver' in package 'app' (package.blood) needs blood pkg lock"
+    let checked = judge_exit(1, "", "error: $message\n")
+    let expected: Option<str> = .Some("blood check with Blood 0.0.25 stopped before the code: $message")
+    assert no_baseline("0.0.25", fetch, checked, baseline_passing()) == expected
+}
+
+test "baseline: a workspace without a package.lock is nothing to fetch from its members" {
+    for path in ["../package.lock", "../../package.lock"] {
+        let fetch = judge_exit(1, "", "pkg: manifest missing: $path\n")
+        assert nothing_to_fetch(fetch)
+        assert baseline_fetched(fetch) is .None
+    }
+    for path in ["../package.blood", "../", "..", "a/package.lock", "/package.lock", "../package.lock.x", "../x/package.lock"] {
+        assert !nothing_to_fetch(judge_exit(1, "", "pkg: manifest missing: $path\n"))
+    }
+}
+
+test "baseline: a new compiler that stops before the code doesn't show an old failure" {
+    let checked = judge_exit(1, "", "error: $BASELINE_PIN\n")
+    let why = "it failed with the old compiler, and the new one stopped before the code: $BASELINE_PIN"
+    let check = compare_whole("check", judge_exit(1, "", BASELINE_CODE_ERROR), checked, "")
+    assert judge_summary(check) == "new= old= fixed= unjudged=*"
+    assert check.failures.not_judged[0].detail == why && check.note == ""
+    let tests = compare_tests(judge_suite([judge_fail("a", "x"), judge_pass("b")]), baseline_refused_request(BASELINE_PIN))
+    assert judge_summary(tests) == "new= old= fixed= unjudged=*"
+    assert tests.failures.not_judged[0].detail == why
+
+    assert judge_summary(compare_whole("check", baseline_good(), checked, "")) == "new=* old= fixed= unjudged="
+    assert judge_summary(compare_tests(baseline_passing(), baseline_refused_request(BASELINE_PIN))) == "new=* old= fixed= unjudged="
+}
+
+test "baseline: other ends of fetch are not nothing to fetch" {
+    assert !nothing_to_fetch(judge_exit(0, "", "pkg: manifest missing: package.lock\n"))
+    assert !nothing_to_fetch(judge_ran(.TimedOut, "", "pkg: manifest missing: package.lock\n"))
+    assert !nothing_to_fetch(judge_exit(1, "", "pkg: manifest missing: package.blood\n"))
+}
+
+test "baseline: a real code error" {
+    let checked = judge_exit(1, "", BASELINE_CODE_ERROR)
+    assert no_baseline("0.0.25", baseline_good(), checked, baseline_passing()) is .None
+    let quoted = judge_exit(1, "", "$BASELINE_CODE_ERROR\n3 | // run blood pkg fetch\n  run blood pkg fetch\n[check] run blood pkg fetch\n")
+    assert no_baseline("0.0.25", baseline_good(), quoted, baseline_passing()) is .None
+}
+
+test "baseline: a test run that refused a test" {
+    let tests = judge_suite([judge_refuse("a", BASELINE_RECEIPT)])
+    assert no_baseline("0.0.25", baseline_good(), baseline_good(), tests) is .None
+}
+
+test "baseline: timed out check and test" {
+    let slow = judge_ran(.TimedOut, "", "error: $BASELINE_RECEIPT\n")
+    assert no_baseline("0.0.25", baseline_good(), slow, slow) is .None
+}
+
+test "baseline: the sentence is one line" {
+    let fetch = judge_ran(.CouldNotRun("first\r\nsecond\nthird"), "", "")
+    assert baseline_fetch_says(fetch, "could not run: first  second third")
+}
