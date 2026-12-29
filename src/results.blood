@@ -41,17 +41,31 @@ priv fn results_version(text: str, field: str) -> semver.Version fails { EngineE
     version
 }
 
-/// The steps of `upgrade_in`, all of which every upgrade reports.
+/// The steps of `upgrade_in`, all of which every upgrade reports. The project's own commands may
+/// follow `test` before the upgrade, and then the same ones must follow `test` after it. The result of
+/// such a command must fit its exit code.
 priv fn results_check_commands(commands: Vec<CommandReport>) fails { EngineError } {
     let steps: Vec<(Phase, str)> = [
         (.Before, "pkg fetch"), (.Before, "check"), (.Before, "test"), (.Upgrade, "pkg update"), (.Upgrade, "pkg fetch"),
         (.Upgrade, "rewrite"), (.Upgrade, "lint --fix"), (.After, "check"), (.After, "test"),
     ]
     let wrong = "the commands are not the ones an upgrade runs"
-    if commands.len() != steps.len() { fail results_unusable(wrong) }
+    if commands.len() < steps.len() || (commands.len() - steps.len()) % 2 != 0 { fail results_unusable(wrong) }
+    let own = (commands.len() - steps.len()) / 2
     for i in 0..steps.len() {
+        // The first three steps come before the project's own commands, the others after them
+        let at = if i < 3 { i } else { i + own }
         match steps[i] {
-            (phase, name) => if commands[i].phase != phase || commands[i].command != name { fail results_unusable(wrong) }
+            (phase, name) => if commands[at].phase != phase || commands[at].command != name { fail results_unusable(wrong) }
+        }
+    }
+    for i in 0..own {
+        let before = 3 + i
+        let after = steps.len() + own + i
+        let name = commands[before].command
+        if commands[before].phase != .Before || commands[after].phase != .After || commands[after].command != name
+            || !is_verify(name) || name == VERIFY_PREFIX || name.contains("\n") || name.contains("\r") {
+            fail results_unusable(wrong)
         }
     }
     for c in commands {
@@ -61,6 +75,9 @@ priv fn results_check_commands(commands: Vec<CommandReport>) fails { EngineError
         }
         if c.exit_code.is_some() != exited { fail results_unusable("a command's exit code does not fit its outcome") }
         if !exited && c.ok { fail results_unusable("a command that did not exit cannot be ok") }
+        if is_verify(c.command) && c.ok != (c.exit_code == .Some(0)) {
+            fail results_unusable("a verify command's result does not fit its exit code")
+        }
     }
 }
 
