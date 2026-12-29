@@ -1,0 +1,11 @@
+namespace transfuse
+
+/// The bot's own branch, the only one it ever pushes.
+pub const BOT_BRANCH: str = "blood-transfuse/upgrade"
+
+/// Publishes the results of a run as one pull request. Returns what it did, for people.
+pub fn run_publish(options: PublishOptions) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { UsageError, EngineError } {
+    let _ = find_checkout(options.project)?
+    let _ = read_results(options.results)?
+    fail EngineError { message: "not built yet" }
+}

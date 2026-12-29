@@ -1,0 +1,99 @@
+namespace transfuse
+
+/// What `gh` needs to talk about one repository.
+pub struct Github {
+    /// `owner/name`.
+    pub repo: str
+    pub token: str
+    /// A folder of this run's own: the HOME of `gh`, and the place for its input files.
+    pub home: str
+}
+
+/// One commit of the bot's branch that the default branch doesn't have.
+@derive(Eq, Show, std.Json)
+pub struct BranchCommit {
+    pub sha: str
+    pub tree: str
+    pub parents: Vec<str>
+    /// Email addresses.
+    pub author: str
+    pub committer: str
+}
+
+/// The bot's branch on GitHub.
+@derive(Eq, Show)
+pub struct BotBranch {
+    pub sha: str
+    pub commits: Vec<BranchCommit>
+}
+
+/// A pull request from the bot's branch.
+@derive(Eq, Show, std.Json)
+pub struct Pull {
+    pub number: u64
+    /// `open` or `closed`.
+    pub state: str
+    pub merged: bool
+    pub draft: bool
+    pub title: str
+    /// The repository its branch is in, unknown when that was deleted.
+    pub repo: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum PullPlan {
+    Create
+    Update { pull: Pull }
+    /// A person closed the pull request for this same upgrade.
+    Declined { number: u64 }
+}
+
+/// What a pull request should look like.
+pub struct PullText {
+    pub title: str
+    pub body: str
+    pub draft: bool
+}
+
+pub fn read_default_branch(github: Github) -> str needs { Runner } fails { EngineError } {
+    let ran = Runner.run(Request { argv: ["gh", github.repo.clone()], cwd: github.home.clone(), timeout_s: 1 })
+    fail EngineError { message: "not built yet: ${git_problem(ran)}" }
+}
+
+/// The bot's branch `branch` as it is now, `.None` when there is none. `head` is a commit of the
+/// default branch.
+pub fn read_bot_branch(github: Github, branch: str, head: str) -> Option<BotBranch> needs { Runner } fails { EngineError } {
+    let _ = read_default_branch(github)?
+    fail EngineError { message: "not built yet: $branch $head" }
+}
+
+/// Whether a person may have work on the branch. The bot only ever has one commit there.
+pub fn changed_by_person(commits: Vec<BranchCommit>, bot_email: str) -> bool {
+    commits.len() > 0 && bot_email == ""
+}
+
+/// All pull requests from `branch`, the newest first.
+pub fn read_pulls(github: Github, branch: str) -> Vec<Pull> needs { Runner } fails { EngineError } {
+    let _ = read_default_branch(github)?
+    fail EngineError { message: "not built yet: $branch" }
+}
+
+/// What to do for the upgrade called `title`. `pulls` has the newest first.
+pub fn plan_pull(pulls: Vec<Pull>, repo: str, title: str) -> PullPlan {
+    if pulls.is_empty() && repo != title { return .Create }
+    .Declined(0)
+}
+
+/// Opens a pull request from `branch` to `base`. Returns its number.
+pub fn create_pull(github: Github, branch: str, base: str, text: PullText) -> u64 needs { Runner, std.sys.Fs } fails { EngineError } {
+    make_dir(github.home)?
+    let _ = read_default_branch(github)?
+    fail EngineError { message: "not built yet: $branch $base ${text.title}" }
+}
+
+/// Brings an open pull request up to date. Returns a note for the user, or "".
+pub fn update_pull(github: Github, pull: Pull, text: PullText) -> str needs { Runner, std.sys.Fs } fails { EngineError } {
+    make_dir(github.home)?
+    let _ = read_default_branch(github)?
+    fail EngineError { message: "not built yet: ${pull.number} ${text.title}" }
+}

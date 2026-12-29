@@ -1,0 +1,24 @@
+namespace transfuse
+
+/// The results of an engine run. The project's code could have written them, so they are untrusted.
+pub struct Results {
+    pub report: Report
+    pub patch: Vec<u8>
+}
+
+/// Reads `report.json` and `changes.patch` in the folder `dir`. Nothing else there is looked at.
+pub fn read_results(dir: str) -> Results needs { std.sys.Fs } fails { EngineError } {
+    if !(std.sys.Fs.exists(dir) ?? false) { fail EngineError { message: "$dir does not exist" } }
+    fail EngineError { message: "not built yet" }
+}
+
+/// Reads the text of a `report.json` strictly.
+pub fn parse_report(text: str) -> Report fails { EngineError } {
+    fail EngineError { message: "not built yet: ${text.len()}" }
+}
+
+/// The names of the files in `raw`, the output of `git diff --raw -z --no-renames`. Refuses them all
+/// when one of them must not be changed. `prefix` is the project's folder, "" for the root.
+pub fn check_changes(raw: str, prefix: str) -> Vec<str> fails { EngineError } {
+    fail EngineError { message: "not built yet: $raw $prefix" }
+}
