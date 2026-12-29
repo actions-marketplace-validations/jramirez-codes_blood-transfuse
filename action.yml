@@ -1,0 +1,71 @@
+name: blood-transfuse
+description: Upgrades a Blood project to the newest compiler release and writes a patch, a report and a pull request text
+inputs:
+  project:
+    description: Folder of the Blood project
+    default: "."
+  from:
+    description: Version to upgrade from (default is the project's toolchain pin)
+    default: ""
+  to:
+    description: Version to upgrade to (default is the latest stable release)
+    default: ""
+  timeout:
+    description: Time limit in seconds for each blood command
+    default: "900"
+  binary:
+    description: For blood-transfuse's own repository, a built binary to use instead of a release
+    default: ""
+outputs:
+  results:
+    description: Folder with the results
+    value: ${{ steps.run.outputs.results }}
+runs:
+  using: composite
+  steps:
+    - name: Get blood-transfuse
+      id: get
+      shell: bash
+      env:
+        BINARY: ${{ inputs.binary }}
+      run: |
+        set -euo pipefail
+        if [ -n "$BINARY" ]; then
+          echo "program=$(realpath -- "$BINARY")" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # The action's own package.blood, so a tag, branch or commit pin all get the release that belongs to it
+        version=$(sed -n 's/^ *version: "\([^"]*\)"$/\1/p' "$GITHUB_ACTION_PATH/package.blood")
+        if [ -z "$version" ]; then echo "::error::no version in blood-transfuse's package.blood"; exit 1; fi
+        if [ "$RUNNER_OS" != Linux ]; then echo "::error::blood-transfuse runs only on Linux, not $RUNNER_OS"; exit 1; fi
+        case "$RUNNER_ARCH" in
+          X64) arch=x86_64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "::error::blood-transfuse has no binary for $RUNNER_ARCH, only X64 and ARM64"; exit 1 ;;
+        esac
+        name="blood-transfuse-$version-linux-$arch"
+        url="https://github.com/jramirez-codes/blood-transfuse/releases/download/v$version"
+        dir=$(mktemp -d "$RUNNER_TEMP/blood-transfuse.XXXXXX")
+        cd "$dir"
+        for file in "$name" SHA256SUMS.txt; do
+          curl -q --proto =https --proto-redir =https --tlsv1.2 -fsSL --retry 2 -o "$file" "$url/$file"
+        done
+        line=$(awk -v name="$name" '$2 == name || $2 == "*" name' SHA256SUMS.txt)
+        if [ "$(grep -c . <<< "$line")" != 1 ]; then echo "::error::SHA256SUMS.txt must have exactly one line for $name"; exit 1; fi
+        sha256sum -c --strict - <<< "$line"
+        chmod +x "$name"
+        echo "program=$PWD/$name" >> "$GITHUB_OUTPUT"
+    - name: Upgrade
+      id: run
+      shell: bash
+      env:
+        PROGRAM: ${{ steps.get.outputs.program }}
+        PROJECT: ${{ inputs.project }}
+        FROM: ${{ inputs.from }}
+        TO: ${{ inputs.to }}
+        TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        set -euo pipefail
+        OUT="$RUNNER_TEMP/blood-transfuse-results"
+        "$PROGRAM" --timeout "$TIMEOUT" --out "$OUT" ${FROM:+"--from=$FROM"} ${TO:+"--to=$TO"} -- "$PROJECT"
+        echo "results=$OUT" >> "$GITHUB_OUTPUT"

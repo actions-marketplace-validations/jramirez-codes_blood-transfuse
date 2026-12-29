@@ -1,0 +1,179 @@
+namespace transfuse
+
+const REPORT_LIMIT: u64 = 67_108_864
+const PATCH_LIMIT: u64 = 67_108_864
+
+/// The results of an engine run. The project's code could have written them, so they are untrusted.
+pub struct Results {
+    pub report: Report
+    pub patch: Vec<u8>
+}
+
+/// Reads at most `max` bytes of a plain file, so links, folders and pipes are refused.
+priv fn results_read(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { EngineError } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, max)? } catch {
+        std.sys.IoError { kind, .. } => fail EngineError { message: "could not read $path: $kind" }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Reads `report.json` and `changes.patch` in the folder `dir`. Nothing else there is looked at.
+pub fn read_results(dir: str) -> Results needs { std.sys.Fs } fails { EngineError } {
+    let bytes = results_read(std.path.join(dir, "report.json"), REPORT_LIMIT)?
+    let patch = results_read(std.path.join(dir, "changes.patch"), PATCH_LIMIT)?
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail EngineError { message: "report.json is not UTF-8 text" }
+    }
+    let report = parse_report(text)?
+    if report.status == .UpToDate && !patch.is_empty() {
+        fail EngineError { message: "report.json says up_to_date, but changes.patch is not empty" }
+    }
+    Results { report: move report, patch: move patch }
+}
+
+priv fn results_unusable(why: str) -> EngineError {
+    EngineError { message: "report.json is not usable: $why" }
+}
+
+priv fn results_version(text: str, field: str) -> semver.Version fails { EngineError } {
+    let .Some(version) = parse_version(text) else { fail results_unusable("`$field` is not a version") }
+    if "$version" != text { fail results_unusable("`$field` is not a version") }
+    version
+}
+
+/// The steps of `upgrade_in`, all of which every upgrade reports.
+priv fn results_check_commands(commands: Vec<CommandReport>) fails { EngineError } {
+    let steps: Vec<(Phase, str)> = [
+        (.Before, "pkg fetch"), (.Before, "check"), (.Before, "test"), (.Upgrade, "pkg update"), (.Upgrade, "pkg fetch"),
+        (.Upgrade, "rewrite"), (.Upgrade, "lint --fix"), (.After, "check"), (.After, "test"),
+    ]
+    let wrong = "the commands are not the ones an upgrade runs"
+    if commands.len() != steps.len() { fail results_unusable(wrong) }
+    for i in 0..steps.len() {
+        match steps[i] {
+            (phase, name) => if commands[i].phase != phase || commands[i].command != name { fail results_unusable(wrong) }
+        }
+    }
+    for c in commands {
+        let exited = c.outcome == "exited"
+        if !exited && c.outcome != "signalled" && c.outcome != "timed_out" && c.outcome != "could_not_run" {
+            fail results_unusable("a command has an unknown outcome")
+        }
+        if c.exit_code.is_some() != exited { fail results_unusable("a command's exit code does not fit its outcome") }
+        if !exited && c.ok { fail results_unusable("a command that did not exit cannot be ok") }
+    }
+}
+
+/// Reads the text of a `report.json` strictly.
+pub fn parse_report(text: str) -> Report fails { EngineError } {
+    let report: Report = try { std.json.decode<Report>(text)? } catch {
+        std.json.Bad { .. } => fail results_unusable("it is not a report")
+    }
+    // Refuses unknown, missing, repeated and reordered fields at once
+    if report_json(report) != text {
+        fail results_unusable("it is not exactly what this version of blood-transfuse writes")
+    }
+    if report.schema_version != 1 || report.tool != "blood-transfuse" {
+        fail results_unusable("it has another schema version or tool")
+    }
+    let why = report.no_baseline
+    if why.len() > JUDGE_DETAIL_BYTES || why.contains("\n") || why.contains("\r") {
+        fail results_unusable("`no_baseline` is not one short line")
+    }
+    let from = results_version(report.from, "from")?
+    let to = results_version(report.to, "to")?
+    let failures = report.failures
+    if report.status == .UpToDate {
+        if from < to { fail results_unusable("it says up_to_date, but `from` is older than `to`") }
+        if !report.commands.is_empty() || why != "" || !report.comparisons.is_empty() || !report.manual_work.is_empty() || !report.added_deps.is_empty()
+            || !failures.new.is_empty() || !failures.already_failing.is_empty() || !failures.fixed.is_empty()
+            || !failures.not_judged.is_empty() {
+            fail results_unusable("it says up_to_date, but lists work")
+        }
+    } else {
+        if from >= to { fail results_unusable("`from` is not older than `to`") }
+        results_check_commands(report.commands)?
+        if status_of(report.commands, failures, report.pin_held, report.manual_work.len()) != report.status {
+            fail results_unusable("its status does not match its contents")
+        }
+    }
+    report
+}
+
+priv fn results_refused(why: str) -> EngineError {
+    EngineError { message: "the patch is refused: $why" }
+}
+
+/// Untrusted text for a message.
+priv fn results_show(text: str, max: u64) -> str {
+    one_line(shorten(text, max))
+}
+
+priv fn results_check_mode(mode: str, name: str) fails { EngineError } {
+    if mode == "000000" || mode == "100644" || mode == "100755" { return }
+    let shown = results_show(name, 300)
+    if mode == "120000" { fail results_refused("$shown is a symbolic link") }
+    if mode == "160000" { fail results_refused("$shown is a Git repository of its own") }
+    fail results_refused("$shown has the unexpected mode ${results_show(mode, 200)}")
+}
+
+/// Whether Git or GitHub could read `part` as `.git` or `.github`. Windows drops trailing dots and
+/// spaces, and knows `.git` as `git~1`. macOS ignores some invisible characters.
+priv fn results_is_git_part(part: str) -> bool {
+    let seen = ""
+    for c in part.chars() {
+        if report_dropped(c) || (c >= 0x206A && c <= 0x206F) { continue }
+        std.text.push_char(mut seen, std.text.Char(c))
+    }
+    let bytes = std.bytes.of_str(seen)
+    for i in 0..bytes.len() {
+        bytes[i] = std.text.ascii_lower(bytes[i])
+    }
+    while !bytes.is_empty() && (bytes[bytes.len() - 1] == '.' || bytes[bytes.len() - 1] == ' ') {
+        bytes.truncate(bytes.len() - 1)
+    }
+    let base = std.text.from_utf8_lossy(bytes.view_of())
+    base == ".git" || base == ".github" || base == "git~1"
+}
+
+priv fn results_check_name(name: str, prefix: str) fails { EngineError } {
+    if name.is_empty() { fail results_refused("a file has an empty name") }
+    let shown = results_show(name, 300)
+    let unsafe_name = name.starts_with("/") || name.contains("\\")
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { unsafe_name = true }
+    }
+    let parts = name.split("/")
+    for part in parts {
+        if part == "" || part == "." || part == ".." { unsafe_name = true }
+    }
+    if unsafe_name { fail results_refused("$shown is not a safe file name") }
+    if prefix != "" && !name.starts_with("$prefix/") { fail results_refused("$shown is outside the project") }
+    for part in parts {
+        if results_is_git_part(part) { fail results_refused("$shown is in .git or .github") }
+    }
+}
+
+/// The names of the files in `raw`, the output of `git diff --raw -z --no-renames`. Refuses them all
+/// when one of them must not be changed. `prefix` is the project's folder, "" for the root.
+pub fn check_changes(raw: str, prefix: str) -> Vec<str> fails { EngineError } {
+    if raw.is_empty() { fail results_refused("it changes nothing") }
+    let wrong = "the list of changes does not have the expected shape"
+    let fields = raw.split("\0")
+    // The final NUL leaves one empty field behind
+    if !raw.ends_with("\0") || fields.len() % 2 != 1 { fail results_refused(wrong) }
+    let names: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i + 1 >= fields.len() { break }
+        if !fields[i].starts_with(":") { fail results_refused(wrong) }
+        let parts = fields[i].split(" ")
+        if parts.len() < 5 { fail results_refused(wrong) }
+        let name = fields[i + 1].clone()
+        results_check_mode("${parts[0][1..]}", name)?
+        results_check_mode(parts[1], name)?
+        results_check_name(name, prefix)?
+        names.push(move name)
+        continue(i + 2)
+    }
+    names
+}

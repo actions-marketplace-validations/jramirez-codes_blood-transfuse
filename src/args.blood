@@ -12,14 +12,23 @@ pub struct Options {
     pub add_deps: bool = true
 }
 
+/// For `blood-transfuse publish`.
+pub struct PublishOptions {
+    pub project: str = "."
+    /// The `--out` folder of the run to publish.
+    pub results: str = ".blood-transfuse"
+}
+
 pub enum Action {
     Run { options: Options }
+    Publish { options: PublishOptions }
     ShowHelp
     ShowVersion
 }
 
 pub const HELP: str = """
     usage: blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps]
+           blood-transfuse publish [PROJECT_DIR] [--results DIR]
     Upgrades a copy of a Blood project to a newer compiler and writes a patch, a report and a pull request text.
 
       --from X.Y.Z       the version to upgrade from (default: the project's `toolchain:` pin)
@@ -31,6 +40,12 @@ pub const HELP: str = """
       -h, --help         show this help
       --version          show the version
 
+    publish applies such results to a fresh checkout of the default branch, pushes them to the branch
+    blood-transfuse/upgrade and opens or updates one pull request. It is for a GitHub Actions job that runs none of
+    the project's code. It needs git, gh and the variables GH_TOKEN, GITHUB_REPOSITORY and GITHUB_REF.
+
+      --results DIR      the --out folder of the run to publish (default: .blood-transfuse)
+
     Exit status: 0 finished (report.json says up_to_date, clean or needs_work), 1 the engine failed, 2 wrong usage.
 
     """
@@ -39,6 +54,7 @@ pub const HELP: str = """
 pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
     if args_has_flag(args, "-h") || args_has_flag(args, "--help") { return .ShowHelp }
     if args_has_flag(args, "--version") { return .ShowVersion }
+    if args.get_cloned(0) == .Some("publish") { return .Publish(parse_publish(args)?) }
 
     let options = Options {}
     let given: Vec<str> = []
@@ -102,6 +118,42 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
         }
     }
     .Run(move options)
+}
+
+/// Reads the arguments after the word `publish`, which is the first of `args`.
+priv fn parse_publish(args: Vec<str>) -> PublishOptions fails { UsageError } {
+    let options = PublishOptions {}
+    let has_project = false
+    let has_results = false
+    let only_folders = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: view str = args[i]
+        i += 1
+        if !only_folders && arg == "--" {
+            only_folders = true
+        } else if !only_folders && (arg == "--results" || arg.starts_with("--results=")) {
+            if has_results { fail UsageError { message: "--results is given twice" } }
+            has_results = true
+            let value = ""
+            if arg.starts_with("--results=") {
+                value = arg["--results=".len()..].clone()
+            } else if i < args.len() && !args[i].starts_with("--") {
+                value = args[i].clone()
+                i += 1
+            }
+            if value == "" { fail UsageError { message: "--results needs a value" } }
+            options.results = move value
+        } else if !only_folders && arg.starts_with("-") {
+            fail UsageError { message: "unknown option \"$arg\" for publish" }
+        } else {
+            if arg == "" { fail UsageError { message: "the project folder is empty" } }
+            if has_project { fail UsageError { message: "only one project folder can be given" } }
+            has_project = true
+            options.project = "$arg"
+        }
+    }
+    options
 }
 
 /// Whether `flag` stands before any `--`.

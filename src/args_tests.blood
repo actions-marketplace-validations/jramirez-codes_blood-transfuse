@@ -9,6 +9,7 @@ priv fn args_outcome(args: Vec<str>) -> str {
         .ShowHelp => "help",
         .ShowVersion => "version",
         .Run(options) => args_summary(options),
+        .Publish(options) => "publish ${options.project} results=${options.results}",
     }
 }
 
@@ -73,6 +74,25 @@ test "args: bad timeouts" {
         let expected = "error: --timeout must be a number of seconds from 1 to 86400, not \"$value\""
         assert args_outcome(["--timeout", value.clone()]) == expected
     }
+}
+
+test "args: publish" {
+    assert args_outcome(["publish"]) == "publish . results=.blood-transfuse"
+    assert args_outcome(["publish", "--results", "r", "app"]) == "publish app results=r"
+    assert args_outcome(["publish", "--results=a=b", "--", "-app"]) == "publish -app results=a=b"
+    assert args_outcome(["publish", "--help"]) == "help"
+    // A project folder with that name is still possible.
+    assert args_outcome(["./publish"]).starts_with("./publish from=-")
+    assert args_outcome(["--", "publish"]).starts_with("publish from=-")
+}
+
+test "args: publish refuses wrong usage" {
+    assert args_outcome(["publish", "--results"]) == "error: --results needs a value"
+    assert args_outcome(["publish", "--results="]) == "error: --results needs a value"
+    assert args_outcome(["publish", "--results=a", "--results", "b"]) == "error: --results is given twice"
+    assert args_outcome(["publish", "--from=0.0.1"]) == "error: unknown option \"--from=0.0.1\" for publish"
+    assert args_outcome(["publish", "a", "b"]) == "error: only one project folder can be given"
+    assert args_outcome(["publish", ""]) == "error: the project folder is empty"
 }
 
 test "args: repeats, folders and unknown options" {

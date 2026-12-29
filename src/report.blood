@@ -15,6 +15,18 @@ pub fn shorten(text: str, max: u64) -> str {
     out
 }
 
+/// Untrusted text for a log, on one line. GitHub reads a line that starts with `::`, or has `##[`
+/// anywhere, as a command to the runner.
+pub fn one_line(text: str) -> str {
+    let out = ""
+    for c in text.replace("\r\n", "\n").chars() {
+        let ends = c == '\n' || c == '\r' || c == '\t' || c == 0x2028 || c == 0x2029
+        let ch: u32 = if ends { ' ' } else if report_dropped(c) { '?' } else { c }
+        std.text.push_char(mut out, std.text.Char(ch))
+    }
+    out.replace("##[", "## [")
+}
+
 /// The text of `report.json`.
 pub fn report_json(report: Report) -> str {
     let out = std.json.encode_pretty(report)
