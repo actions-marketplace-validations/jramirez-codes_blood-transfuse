@@ -1,5 +1,8 @@
 name: blood-transfuse
-description: Upgrades a Blood project to the newest compiler release and writes a patch, a report and a pull request text
+description: Upgrades your Blood project when a new compiler version ships, tests it before and after, and prepares one pull request
+branding:
+  icon: droplet
+  color: red
 inputs:
   project:
     description: Folder of the Blood project

@@ -198,6 +198,16 @@ test "report: no baseline is said once, in a code block" {
     assert body.split("### No baseline").len() == 2
 }
 
+test "report: a renewed package.lock is said" {
+    let report = report_sample(.NeedsWork)
+    assert !pr_body(report).contains("renewed") && report_json(report).contains("\"lock_renewed\": false")
+    report.lock_renewed = true
+    let body = pr_body(report)
+    assert body.contains("\n\n### The baseline used a renewed package.lock\n\nBlood 0.0.25 refused the refs in the committed package.lock,")
+    assert body.contains("can differ from what is committed")
+    assert report_json(report).contains("\"lock_renewed\": true")
+}
+
 test "report: without a baseline nothing failed with both compilers" {
     let report = report_sample(.NeedsWork)
     for command in ["check", "test"] {

@@ -13,7 +13,7 @@
 the official migrations, tests the project before and after, and shows which failures are new.
 
 > [!NOTE]
-> **Early days.** Blood is pre-alpha and this is a first release. Read [what to expect](#what-to-expect) before you set it up.
+> **Early days.** Blood is pre-alpha and these are its first releases. Read [what to expect](#what-to-expect) before you set it up.
 
 ## How it works
 
@@ -23,6 +23,7 @@ the official migrations, tests the project before and after, and shows which fai
 
 1. **Spot.** Compares your `toolchain:` pin with the latest Blood release. If they match, it stops.
 2. **Baseline.** Runs `blood pkg fetch`, `blood check` and `blood test` on the version you use now.
+   If that version refuses the refs in `package.lock`, it renews the file for this step only, and the results say so.
 3. **Upgrade.** Runs `blood pkg update`, `blood pkg fetch`, `blood rewrite --to` and `blood lint --fix` with the new version.
    Between the rewrite and the lint fixes, it adds the dependency entries that the new compiler finds missing to
    `package.blood`.
@@ -58,6 +59,10 @@ advice, the pull request is ready and says so near the top. Read the advice: beh
 If it left something that it could have done, [tell us](https://github.com/jramirez-codes/blood-transfuse/issues/new/choose).
 
 ## Set it up
+
+> [!IMPORTANT]
+> It takes two actions in two jobs. The snippet that GitHub Marketplace suggests has only the first one, which opens no pull
+> request: start from the example in step 1.
 
 Your project needs a `toolchain:` pin in `package.blood` or `workspace.blood`, such as `toolchain: "0.0.25"`. Without one, see
 [below](#without-a-toolchain-pin).
@@ -95,7 +100,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 `BLOOD_TRANSFUSE_TOKEN`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse/publish@v0.1.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.2.0
         with:
           results: ${{ runner.temp }}/results
           token: ${{ secrets.BLOOD_TRANSFUSE_TOKEN }}
@@ -104,12 +109,12 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 **If the project is in a subfolder**, give both actions the same `project`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.1.0
+      - uses: jramirez-codes/blood-transfuse@v0.2.0
         id: engine
         with:
           project: my/project
       # and in the publish job
-      - uses: jramirez-codes/blood-transfuse/publish@v0.1.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.2.0
         with:
           project: my/project
           results: ${{ runner.temp }}/results
@@ -132,7 +137,8 @@ upgrade. A pin saves you that.
 
 An upgrade runs 9 `blood` commands, each with this limit. Adding missing dependency entries takes more runs, which together
 get the time of one command. That is at most 10 times `timeout`, or 150 minutes by default, and the `upgrade` job's
-`timeout-minutes: 160` leaves 10 for the rest. With a higher `timeout`, also raise `timeout-minutes`: a job that GitHub stops
+`timeout-minutes: 160` leaves 10 for the rest. Renewing a stale `package.lock` for the baseline shares the time of the first
+`blood pkg fetch`, so it adds nothing. With a higher `timeout`, also raise `timeout-minutes`: a job that GitHub stops
 leaves no report.
 
 ### Limits
@@ -188,10 +194,11 @@ It upgrades a temporary copy of the committed project and never changes your che
 
 - `changes.patch`: apply it with `git apply` from the root of the repository. It is empty when nothing had to change, and
   `git apply` refuses an empty patch.
-- `report.json`: every command (except the extra runs that add missing dependency entries), which failures are new,
-  already there, fixed or not judged, what is left to do by hand (`manual_work`) and the compiler's advice (`advice`). Advice
-  is grouped by symbol and message, with a count and the first 5 places. It lists at most 500 items, and `advice_left_out`
-  says how many more there were.
+- `report.json`: every command (except the extra runs that add missing dependency entries or renew a stale `package.lock`),
+  which failures are new, already there, fixed or not judged, what is left to do by hand (`manual_work`) and the compiler's
+  advice (`advice`). Advice is grouped by symbol and message, with a count and the first 5 places. It lists at most 500 items,
+  and `advice_left_out` says how many more there were. `lock_renewed` says that the baseline used a renewed `package.lock`, so
+  it can differ from what is committed.
 - `pr_body.md`: the same for people, as a pull request text.
 
 | Option | Default |

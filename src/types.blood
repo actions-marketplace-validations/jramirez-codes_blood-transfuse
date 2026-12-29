@@ -166,6 +166,9 @@ pub struct Report {
     /// Why the old compiler never got to look at the code, or "". Then no later failure is judged.
     /// Quotes the compiler: untrusted.
     pub no_baseline: str = ""
+    /// The old compiler refused the refs in the committed package.lock, so `check` and `test` before the
+    /// upgrade used one that it renewed. Its runs for that are not in `commands`.
+    pub lock_renewed: bool = false
     pub failures: Failures = Failures {}
     /// Dependency entries the new compiler asked for. The runs that found them are not in `commands`.
     pub added_deps: Vec<AddedDep> = []

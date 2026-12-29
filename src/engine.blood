@@ -191,6 +191,16 @@ priv fn is_already_added(copy: str, deps: DepsStep, item: ManualWork) -> bool ne
     false
 }
 
+/// Lets the old compiler renew package.lock in the copy for the baseline, and fetches again. Returns how
+/// that fetch ended, or `.None` when the update failed. Both only get what is left of the time of the
+/// first fetch, so that a job limit can be worked out.
+priv fn renew_lock(lab: Lab, program: str, version: str, deadline_ns: u64) -> Option<Ran> needs { Runner, std.sys.Clock, std.sys.Stdio } {
+    let tool = DepsTool { lab: lab.clone(), program: program.clone(), version: version.clone(), deadline_ns }
+    let update = deps_blood(tool, "pkg update (stale package.lock)", ["pkg", "update"])
+    if update.outcome != .Exited(0) { return .None }
+    .Some(deps_blood(tool, "pkg fetch (renewed package.lock)", ["pkg", "fetch"]))
+}
+
 /// Does the whole upgrade in `work`, an empty folder, and writes the results to `out`.
 priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) -> Report needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { UsageError, EngineError } {
     refuse_dirty(checkout)?
@@ -219,7 +229,13 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     let new = ensure_toolchain(toolchains, to)?
 
     // Every copy has an empty HOME, and without the packages `check` and `test` stop before the code.
+    let deadline_ns = std.sys.Clock.now() + options.timeout_s * NS_PER_SECOND
     let fetch_before = blood(lab, .Before, old, report.from, "pkg fetch", ["pkg", "fetch"])
+    let fetched = fetch_before.ran.clone()
+    if stale_lock(fetched) && renew_lock(lab, old, report.from, deadline_ns) is .Some(again) {
+        report.lock_renewed = true
+        fetched = again.clone()
+    }
     let check_before = blood(lab, .Before, old, report.from, "check", ["check"])
     let test_before = blood(lab, .Before, old, report.from, "test", ["--json", "test"])
 
@@ -258,10 +274,11 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     let check_after = blood(lab, .After, new, report.to, "check", ["check"])
     let test_after = blood(lab, .After, new, report.to, "test", ["--json", "test"])
 
-    let compared = if no_baseline(report.from, fetch_before.ran, check_before.ran, test_before.ran) is .Some(why) {
+    let compared = if no_baseline(report.from, fetched, check_before.ran, test_before.ran) is .Some(why) {
         report.no_baseline = why.clone()
         let unseen = Ran { outcome: .CouldNotRun(why.clone()) }
-        [compare_whole("check", unseen, check_after.ran, ""), compare_tests(unseen, test_after.ran)]
+        let note = "there is no baseline, so single tests could not be compared: $why"
+        [compare_whole("check", unseen, check_after.ran, ""), compare_whole("test", unseen, test_after.ran, note)]
     } else {
         [compare_whole("check", check_before.ran, check_after.ran, ""), compare_tests(test_before.ran, test_after.ran)]
     }
