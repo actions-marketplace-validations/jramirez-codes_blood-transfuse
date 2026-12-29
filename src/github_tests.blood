@@ -1,0 +1,312 @@
+namespace transfuse
+
+const TOKEN: str = "ghs_secret123"
+const HEAD: str = "1111111111111111111111111111111111111111"
+const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+const BOT: str = "bot@example.com"
+
+/// Plays `gh` from files in `dir` and starts nothing. Call N answers with `out-N`, `err-N` and
+/// `code-N`, all optional, and leaves `argv-N`, `env-N`, `meta-N` and, for `--input`, `input-N`.
+layer Runner.FakeGh(move dir: str): Runner needs { std.sys.Fs } {
+    fn run(request: Request) -> Ran {
+        let n: u64 = 0
+        while std.sys.Fs.exists("$dir/argv-$n") ?? false { n += 1 }
+        std.sys.write_text("$dir/argv-$n", std.text.join(request.argv, "\n")) ?? ()
+        let env = request.env.clone() ?? []
+        std.sys.write_text("$dir/env-$n", std.text.join(env, "\n")) ?? ()
+        std.sys.write_text("$dir/meta-$n", "${request.cwd} ${request.timeout_s}") ?? ()
+        for i in 0..request.argv.len() {
+            if request.argv[i] == "--input" && i + 1 < request.argv.len() {
+                let sent = std.sys.Fs.read_text(request.argv[i + 1]) ?? "unreadable"
+                std.sys.write_text("$dir/input-$n", sent) ?? ()
+            }
+        }
+        let code = try { std.num.parse_u64(std.sys.Fs.read_text("$dir/code-$n") ?? "0")? } catch {
+            std.Malformed { .. } => 99,
+            std.Overflow => 99
+        }
+        Ran {
+            outcome: .Exited(code),
+            stdout: std.sys.Fs.read("$dir/out-$n") ?? [],
+            stderr: std.sys.Fs.read("$dir/err-$n") ?? [],
+        }
+    }
+}
+
+priv fn github(dir: str) -> Github {
+    Github { repo: "Owner/name", token: TOKEN, home: "$dir/home" }
+}
+
+priv fn answer(dir: str, n: u64, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/out-$n", out)?
+}
+
+priv fn refuse(dir: str, n: u64, stderr: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/code-$n", "1")?
+    std.sys.write_text("$dir/err-$n", stderr)?
+}
+
+priv fn seen(dir: str, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$dir/$name") ?? ""
+}
+
+priv fn commit(author: str, committer: str) -> BranchCommit {
+    BranchCommit { sha: SHA, tree: HEAD, parents: [HEAD], author: author.clone(), committer: committer.clone() }
+}
+
+priv fn pull(number: u64, state: str, merged: bool, title: str, repo: str) -> Pull {
+    Pull { number, state: state.clone(), merged, draft: false, title: title.clone(), repo: .Some(repo.clone()) }
+}
+
+priv fn default_branch_error(github: Github) -> str needs { Runner } {
+    try {
+        let _ = read_default_branch(github)?
+        ""
+    } catch { EngineError { message } => message }
+}
+
+priv fn branch_error(github: Github) -> str needs { Runner } {
+    try {
+        let _ = read_bot_branch(github, "bot", HEAD)?
+        ""
+    } catch { EngineError { message } => message }
+}
+
+priv fn create_error(github: Github, text: PullText) -> str needs { Runner, std.sys.Fs } {
+    try {
+        let _ = create_pull(github, "bot", "main", text)?
+        ""
+    } catch { EngineError { message } => message }
+}
+
+priv fn update_error(github: Github, old: Pull, text: PullText) -> str needs { Runner, std.sys.Fs } {
+    try {
+        let _ = update_pull(github, old, text)?
+        ""
+    } catch { EngineError { message } => message }
+}
+
+test "github: gh gets only its own environment and the token is not in argv" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "main\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert read_default_branch(github(dir))? == "main"
+        }
+        assert seen(dir, "argv-0") == "gh\napi\nrepos/Owner/name\n--jq\n.default_branch"
+        assert seen(dir, "env-0") == "PATH=/usr/local/bin:/usr/bin:/bin\nHOME=$dir/home\nGH_CONFIG_DIR=$dir/home/gh\nGH_HOST=github.com\nGH_TOKEN=$TOKEN\nGH_PROMPT_DISABLED=1\nGH_NO_UPDATE_NOTIFIER=1\nNO_COLOR=1\nLANG=C.UTF-8"
+        assert seen(dir, "meta-0") == "$dir/home 120"
+    }
+}
+
+test "github: an empty or odd default branch is refused, and a failure gives gh's words" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "\n")?
+        answer(dir, 1, "two words\n")?
+        refuse(dir, 2, "gh: Not Found (HTTP 404) $TOKEN\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert default_branch_error(github(dir)).contains("no usable name")
+            assert default_branch_error(github(dir)).contains("no usable name")
+            assert default_branch_error(github(dir)) == "could not read the default branch of Owner/name: gh: Not Found (HTTP 404) ***"
+        }
+    }
+}
+
+test "github: no branch, and a longer name is not the branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "[]\n")?
+        answer(dir, 1, "[{\"ref\":\"refs/heads/bot-two\",\"sha\":\"$SHA\"}]\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert read_bot_branch(github(dir), "bot", HEAD)? == .None
+            assert read_bot_branch(github(dir), "bot", HEAD)? == .None
+        }
+        assert seen(dir, "argv-2") == ""
+    }
+}
+
+test "github: the branch and its commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "[{\"ref\":\"refs/heads/bot-two\",\"sha\":\"$HEAD\"},{\"ref\":\"refs/heads/bot\",\"sha\":\"$SHA\"}]\n")?
+        answer(dir, 1, "[{\"sha\":\"$SHA\",\"tree\":\"$HEAD\",\"parents\":[\"$HEAD\"],\"author\":\"$BOT\",\"committer\":\"$BOT\"}]\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            let found = read_bot_branch(github(dir), "bot", HEAD)?
+            assert found == .Some(BotBranch { sha: SHA, commits: [commit(BOT, BOT)] })
+        }
+        assert seen(dir, "argv-0").contains("repos/Owner/name/git/matching-refs/heads/bot\n")
+        assert seen(dir, "argv-1").contains("repos/Owner/name/compare/$HEAD...$SHA\n")
+    }
+}
+
+test "github: a bad commit id and bad JSON are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "[{\"ref\":\"refs/heads/bot\",\"sha\":\"0123456789ABCDEF0123456789ABCDEF01234567\"}]")?
+        answer(dir, 1, "[{\"ref\":\"refs/heads/bot\",\"sha\":\"abc\"}]")?
+        answer(dir, 2, "not json")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert branch_error(github(dir)).contains("commit id")
+            assert branch_error(github(dir)).contains("commit id")
+            assert branch_error(github(dir)).contains("unreadable")
+        }
+    }
+}
+
+test "github: only the bot's one commit is not a person's work" {
+    assert !changed_by_person([], BOT)
+    assert !changed_by_person([commit(BOT, BOT)], BOT)
+    assert changed_by_person([commit("p@example.com", BOT)], BOT)
+    assert changed_by_person([commit(BOT, "p@example.com")], BOT)
+    assert changed_by_person([commit(BOT, BOT), commit(BOT, BOT)], BOT)
+}
+
+test "github: pull requests are listed with a deleted repository unknown" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "[{\"number\":7,\"state\":\"open\",\"merged\":false,\"draft\":false,\"title\":\"t\",\"repo\":\"Owner/name\"},{\"number\":3,\"state\":\"closed\",\"merged\":true,\"draft\":false,\"title\":\"t\",\"repo\":null}]\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            let pulls = read_pulls(github(dir), "bot")?
+            assert pulls.len() == 2
+            assert pulls[0] == pull(7, "open", false, "t", "Owner/name")
+            assert pulls[1].repo == .None
+        }
+        assert seen(dir, "argv-0").contains("repos/Owner/name/pulls?head=Owner:bot&state=all&sort=created&direction=desc&per_page=100\n")
+    }
+}
+
+test "github: what to do about the pull request" {
+    let repo = "Owner/name"
+    let open = pull(4, "open", false, "t", "owner/NAME")
+    let closed = pull(5, "closed", false, "t", repo)
+    assert plan_pull([], repo, "t") == .Create
+    assert plan_pull([open.clone()], repo, "t") == .Update(open.clone())
+    assert plan_pull([pull(1, "open", false, "t", "fork/name")], repo, "t") == .Create
+    let unknown = pull(2, "open", false, "t", repo)
+    unknown.repo = .None
+    assert plan_pull([unknown.clone()], repo, "t") == .Create
+    assert plan_pull([closed.clone()], repo, "t") == .Declined(5)
+    assert plan_pull([closed.clone()], repo, "other") == .Create
+    assert plan_pull([pull(6, "closed", true, "t", repo)], repo, "t") == .Create
+    assert plan_pull([closed.clone(), open.clone()], repo, "t") == .Update(open.clone())
+}
+
+test "github: create sends the text unchanged, as a draft or ready" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "12\n")?
+        answer(dir, 1, "13\n")?
+        let title = "a \"quoted\" `title`"
+        let body = "line one\n```\n\"two\" \\ @x\n```\n"
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert create_pull(github(dir), "bot", "main", PullText { title: title.clone(), body: body.clone(), draft: true })? == 12
+            assert create_pull(github(dir), "bot", "main", PullText { title: title.clone(), body: body.clone(), draft: false })? == 13
+        }
+        assert seen(dir, "argv-0") == "gh\napi\n--method\nPOST\nrepos/Owner/name/pulls\n--input\n$dir/home/pull.json\n--jq\n.number"
+        let sent = std.json.decode<GhNewPull>(seen(dir, "input-0"))?
+        assert sent.title == title
+        assert sent.body == body
+        assert sent.head == "bot"
+        assert sent.base == "main"
+        assert sent.draft
+        assert !(std.json.decode<GhNewPull>(seen(dir, "input-1"))?.draft)
+    }
+}
+
+test "github: a repository without drafts gets a ready pull request" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        refuse(dir, 0, "gh: Validation Failed (HTTP 422)\nDraft pull requests are not supported in this repository.\n")?
+        answer(dir, 1, "8\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert create_pull(github(dir), "bot", "main", PullText { title: "t", body: "b", draft: true })? == 8
+        }
+        assert std.json.decode<GhNewPull>(seen(dir, "input-0"))?.draft
+        assert !(std.json.decode<GhNewPull>(seen(dir, "input-1"))?.draft)
+    }
+}
+
+test "github: another failure to create is not retried, and a bad number is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        refuse(dir, 0, "gh: Validation Failed (HTTP 422)\n")?
+        answer(dir, 1, "+5\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert create_error(github(dir), PullText { title: "t", body: "b", draft: true }).contains("HTTP 422")
+            assert seen(dir, "argv-1") == ""
+            assert create_error(github(dir), PullText { title: "t", body: "b", draft: true }).contains("unreadable")
+        }
+    }
+}
+
+test "github: update leaves the draft state alone when it is right" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let title = "a \"quoted\" `title`"
+        let body = "one\ntwo `three`"
+        provide { Runner.FakeGh(dir.clone()) } {
+            let old = pull(9, "open", false, "old", "Owner/name")
+            assert update_pull(github(dir), old, PullText { title: title.clone(), body: body.clone(), draft: false })? == ""
+        }
+        assert seen(dir, "argv-0") == "gh\napi\n--method\nPATCH\nrepos/Owner/name/pulls/9\n--input\n$dir/home/pull.json"
+        let sent = std.json.decode<GhPullText>(seen(dir, "input-0"))?
+        assert sent.title == title
+        assert sent.body == body
+        assert seen(dir, "argv-1") == ""
+    }
+}
+
+test "github: update changes to ready and to draft" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { Runner.FakeGh(dir.clone()) } {
+            let old = pull(9, "open", false, "t", "Owner/name")
+            old.draft = true
+            assert update_pull(github(dir), old, PullText { title: "t", body: "b", draft: false })? == ""
+            old.draft = false
+            assert update_pull(github(dir), old, PullText { title: "t", body: "b", draft: true })? == ""
+        }
+        assert seen(dir, "argv-1") == "gh\npr\nready\n9\n--repo\nOwner/name"
+        assert seen(dir, "argv-3") == "gh\npr\nready\n9\n--repo\nOwner/name\n--undo"
+    }
+}
+
+test "github: failing to become ready is an error, failing to become a draft is a note" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        refuse(dir, 1, "no\n")?
+        refuse(dir, 3, "no\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            let old = pull(9, "open", false, "t", "Owner/name")
+            old.draft = true
+            assert update_error(github(dir), old, PullText { title: "t", body: "b", draft: false }) == "could not mark pull request #9 ready for review: no"
+            old.draft = false
+            assert update_pull(github(dir), old, PullText { title: "t", body: "b", draft: true })? == "could not turn pull request #9 into a draft: no"
+        }
+    }
+}
