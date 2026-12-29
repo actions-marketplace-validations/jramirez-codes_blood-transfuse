@@ -97,6 +97,10 @@ pub fn compare_whole(command: str, before: Ran, after: Ran, note: str) -> Compar
         failures.not_judged.push(judge_failure(command, .None, detail))
         return Comparison { command: command.clone(), method: .WholeCommand, note: said, failures }
     }
+    if command == "off" && after.outcome == .Exited(0) &&judge_unproven(before, after) is .Some(why) {
+        failures.not_judged.push(judge_failure(command, .None, why))
+        return Comparison { command: command.clone(), method: .WholeCommand, note: said, failures }
+    }
     let old = judge_verdict(command, before)
     match judge_verdict(command, after) {
         .Good => {
@@ -201,37 +205,201 @@ pub fn lint_left_warnings(ran: Ran) -> bool {
     }
     let parsed: Option<std.json.Value> = judge_json(ran.stdout)
     let .Some(result) = parsed else { return false }
-    if !result.is_object() || result.len() != 6 {
+    let .Some(report) = result.get_view("lint") else { return judge_only_warnings(result, false) }
+    if !judge_is_fix_result(result) {
         return false
     }
-    for key in ["schema_version", "count", "errors", "warnings", "advice", "findings"] {
-        if result.get_view(key) is .None {
-            return false
-        }
+    // Something fixable was there: the report inside is from before the fixes.
+    let .Some(ok) = result.get_view("ok") else { return false }
+    let .Some(written) = result.get_view("written") else { return false }
+    ok.as_bool() == .Some(false) && judge_number(result, "remaining") > 0 && (judge_number(result, "sites") == 0 || written.as_bool() == .Some(true)) && judge_only_warnings(report, true)
+}
+
+/// How many automatic fixes a run of `blood --json lint --fix` did not apply.
+pub fn lint_unapplied(ran: Ran) -> u64 {
+    if ran.outcome != .Exited(0) && ran.outcome != .Exited(1) {
+        return 0
     }
-    let .Some(errors) = result.get_view("errors") else { return false }
-    let .Some(findings) = result.get_view("findings") else { return false }
-    if errors.as_u64() != .Some(0) || !findings.is_array() || findings.len() == 0 || judge_number(result, "count") != findings.len() {
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    let .Some(result) = parsed else { return 0 }
+    if !judge_is_fix_result(result) {
+        return 0
+    }
+    judge_number(result, "unported")
+}
+
+/// A run of `blood --json lint --fix` as text for people, instead of its JSON.
+pub fn readable_lint_output(ran: Ran) -> str {
+    let errors = std.text.from_utf8_lossy(ran.stderr)
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    if parsed is .Some(result) && judge_lint_text(result) is .Some(text) {
+        return if errors.trim() == "" { text.clone() } else { "${errors.trim()}\n$text" }
+    }
+    let raw = errors.clone()
+    raw.push(std.text.from_utf8_lossy(ran.stdout))
+    raw
+}
+
+priv fn judge_has_keys(object: std.json.Value, keys: [str]) -> bool {
+    if !object.is_object() || object.len() != keys.len() {
         return false
     }
-    for i in 0..findings.len() {
-        let .Some(finding) = findings.at_view(i) else { return false }
-        let .Some(fixable) = finding.get_view("fixable") else { return false }
-        if fixable.as_bool() != .Some(false) {
+    for key in keys {
+        if object.get_view(key) is .None {
             return false
         }
     }
     true
 }
 
-/// How many automatic fixes a run of `blood --json lint --fix` did not apply.
-pub fn lint_unapplied(ran: Ran) -> u64 {
-    0
+/// Whether this is what `lint --fix` prints when something was fixable.
+priv fn judge_is_fix_result(result: std.json.Value) -> bool {
+    if !judge_has_keys(result, ["ok", "lint", "sites", "written", "remaining", "unported"]) {
+        return false
+    }
+    for key in ["sites", "remaining", "unported"] {
+        let .Some(number) = result.get_view(key) else { return false }
+        if number.as_u64() is .None {
+            return false
+        }
+    }
+    let .Some(ok) = result.get_view("ok") else { return false }
+    let .Some(written) = result.get_view("written") else { return false }
+    let .Some(report) = result.get_view("lint") else { return false }
+    let .Some(findings) = report.get_view("findings") else { return false }
+    ok.as_bool() is .Some(_) && written.as_bool() is .Some(_) && findings.is_array()
 }
 
-/// A run of `blood --json lint --fix` as text for people, instead of its JSON.
-pub fn readable_lint_output(ran: Ran) -> str {
-    readable_test_output(ran)
+/// Whether a lint report has findings and none of them is an error. `fixable` findings are only
+/// expected in a report from before the fixes.
+priv fn judge_only_warnings(report: std.json.Value, before_fixes: bool) -> bool {
+    if !judge_has_keys(report, ["schema_version", "count", "errors", "warnings", "advice", "findings"]) {
+        return false
+    }
+    let .Some(errors) = report.get_view("errors") else { return false }
+    let .Some(findings) = report.get_view("findings") else { return false }
+    if errors.as_u64() != .Some(0) || !findings.is_array() || findings.len() == 0 || judge_number(report, "count") != findings.len() {
+        return false
+    }
+    for i in 0..findings.len() {
+        let .Some(finding) = findings.at_view(i) else { return false }
+        let .Some(fixable) = finding.get_view("fixable") else { return false }
+        let .Some(is_fixable) = fixable.as_bool() else { return false }
+        if is_fixable && !before_fixes {
+            return false
+        }
+    }
+    true
+}
+
+/// The text for a lint result or a failure, or nothing when it is neither.
+priv fn judge_lint_text(result: std.json.Value) -> Option<str> {
+    if result.get_view("lint") is .Some(report) && report.get_view("findings") is .Some(findings) && findings.is_array() {
+        let text = judge_findings(report, findings, ", from before the fixes")
+        let counts: Vec<str> = []
+        for key in ["sites", "remaining", "unported"] {
+            if result.get_view(key) is .Some(value) && value.as_u64() is .Some(n) {
+                counts.push("$key=$n")
+            }
+        }
+        if !counts.is_empty() {
+            text.push("\n${std.text.join(counts, " ")}")
+        }
+        return .Some(move text)
+    }
+    if result.get_view("findings") is .Some(findings) && findings.is_array() {
+        return .Some(judge_findings(result, findings, ""))
+    }
+    let lines: Vec<str> = []
+    if result.get_view("diagnostics") is .Some(diagnostics) {
+        for i in 0..diagnostics.len() {
+            if diagnostics.at_view(i) is .Some(element) && element.as_str() is .Some(line) {
+                lines.push(line.clone())
+            }
+        }
+    }
+    if !lines.is_empty() {
+        return .Some(std.text.join(lines, "\n"))
+    }
+    if judge_text(result, "message") is .Some(message) {
+        return .Some(message.clone())
+    }
+    judge_text(result, "error")
+}
+
+priv fn judge_findings(report: std.json.Value, findings: std.json.Value, when: str) -> str {
+    let count = findings.len()
+    if report.get_view("count") is .Some(value) && value.as_u64() is .Some(n) {
+        count = n
+    }
+    let text = "$count findings$when"
+    for i in 0..findings.len() {
+        let .Some(finding) = findings.at_view(i) else { continue }
+        let place: Vec<str> = []
+        if finding.get_view("span") is .Some(span) {
+            if judge_text(span, "file") is .Some(file) {
+                place.push(file.clone())
+            }
+            for key in ["line", "col"] {
+                if span.get_view(key) is .Some(value) && value.as_u64() is .Some(n) {
+                    place.push("$n")
+                }
+            }
+        }
+        let parts: Vec<str> = []
+        if !place.is_empty() {
+            parts.push(std.text.join(place, ":"))
+        }
+        for key in ["rule", "message"] {
+            if judge_text(finding, key) is .Some(part) {
+                parts.push(part.clone())
+            }
+        }
+        text.push("\n${std.text.join(parts, ": ")}")
+    }
+    text
+}
+
+/// Why a run after that exited with 0 does not show that the tests passed, if it doesn't.
+priv fn judge_unproven(before: Ran, after: Ran) -> Option<str> {
+    let .Some(report) = judge_report(after) else {
+        return .Some("nothing in its output shows that tests ran with the new compiler")
+    }
+    let skips = report.skipped > 0 || !report.exclusions.is_empty()
+    for choice in report.choices {
+        if choice.observation is .Some(seen) && seen.stop == "Skipped" {
+            skips = true
+        }
+    }
+    if !skips || judge_same_skips(before, after) {
+        return .None
+    }
+    .Some("tests were skipped with the new compiler, and it is not known whether they were before")
+}
+
+/// Whether both runs can be read and skipped exactly the same tests.
+priv fn judge_same_skips(before: Ran, after: Ran) -> bool {
+    try {
+        judge_skipped(before)? == judge_skipped(after)?
+    } catch {
+        JudgeUnreadable { .. } => false,
+    }
+}
+
+/// The names of the tests a run skipped, sorted.
+priv fn judge_skipped(ran: Ran) -> Vec<str> fails { JudgeUnreadable } {
+    if !judge_finished(ran) {
+        fail JudgeUnreadable { reason: "a run did not finish" }
+    }
+    let run = judge_read(ran)?
+    let names = [key.name.clone() for key in run.excluded]
+    for case in run.cases {
+        if case.state == .Skipped {
+            names.push(case.name.clone())
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    names
 }
 
 /// What a run of `blood --json rewrite` to version `to` left to do by hand.
