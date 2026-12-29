@@ -244,13 +244,13 @@ test "publish: refuses hostile patches before it calls GitHub" {
         let new_file = "new file mode 100644\n--- /dev/null\n+++ b/NAME\n@@ -0,0 +1 @@\n+x\n"
         for (name, why) in [
             (".github/workflows/x.yml", "outside the project"), ("app/.github/x", ".git or .github"), ("app/.GIT/config", ""),
-            ("../out", ""), ("app/../../out", ""), ("/etc/x", ""), ("other", "outside the project"), ("link/x", ""), (".gitmodules", "outside the project"),
+            ("../escaped", ""), ("app/../../escaped", ""), ("/etc/x", ""), ("other", "outside the project"), ("link/x", ""), (".gitmodules", "outside the project"),
         ] {
             let bad = "${good}diff --git a/$name b/$name\n${new_file.replace("NAME", name)}"
             std.sys.write_text("${b.options.out}/changes.patch", bad)?
             let said = publish_from(b, "app")?
             assert said.starts_with("engine: ") && said.contains(why)
-            assert !std.sys.Fs.exists("${b.dir}/out")?
+            assert !std.sys.Fs.exists("${b.dir}/escaped")?
         }
         for (mode, why) in [("120000", "symbolic link"), ("160000", "")] {
             let bad = "${good}diff --git a/app/x b/app/x\nnew file mode $mode\n--- /dev/null\n+++ b/app/x\n@@ -0,0 +1 @@\n+x\n"
@@ -295,12 +295,12 @@ test "publish: only from the default branch" {
         ] {
             let patch = std.sys.EnvPatch.new()
             for (key, usual) in JOB_VARIABLES { patch = (move patch).set(key, if key == name { value } else { usual })? }
-            provide { std.sys.Env.Overlay(move patch), Runner.FakeGithub(b.dir.clone()) } {
+            provide { std.sys.Env.Overlay(move patch), Runner.FakeGithub("${b.dir}") } {
                 let said = try { run_publish(options)? } catch {
-                    UsageError { message } => message.clone()
+                    UsageError { message } => "usage: $message"
                     EngineError { message } => "engine: $message"
                 }
-                assert said.contains(why)
+                assert said.starts_with("usage: ") && said.contains(why)
             }
         }
         assert bot_commit(b) == ""
@@ -312,8 +312,11 @@ test "publish: files whose line ends Git normalises" {
         let t = std.r#test.TempDir.with_prefix("publish")?
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
+        // As old as the file that `commit_crlf` adds, so Git doesn't look at it again either.
+        let untouched = "${b.repo}/untouched.txt"
+        put(untouched, "a\r\nb\r\n", 420)?
+        std.sys.Fs.set_times(untouched, .At(std.time.Timestamp { ns: 1 }), .At(std.time.Timestamp { ns: 1 }))?
         commit_crlf(b, "old.txt")?
-        commit_crlf(b, "untouched.txt")?
         on(b, "0.0.10", "lint", "sed -i s/b/c/ old.txt; rm app.blood; echo x > 'a [new] file'")?
         upgraded(b)?
         assert publish(b)?.starts_with("Opened")
