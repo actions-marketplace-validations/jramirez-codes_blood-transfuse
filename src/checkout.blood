@@ -1,0 +1,128 @@
+namespace transfuse
+
+const GIT_TIMEOUT_S: u64 = 600
+
+/// The files a run writes to its `--out` folder.
+const OUT_FILES: [str; 3] = ["changes.patch", "report.json", "pr_body.md"]
+
+/// The user's Git checkout. It is only ever read.
+pub struct Checkout {
+    pub root: str
+    /// The project's folder in the repository without slashes at its ends, "" for the root.
+    pub prefix: str
+}
+
+/// A program's own words about why it failed, on one line.
+priv fn git_problem(ran: Ran) -> str {
+    match ran.outcome {
+        .Exited(code) => {
+            let said = std.text.from_utf8_lossy(ran.stderr)
+            let line = shorten(said.trim(), 600)
+            if line == "" { "it exited with $code" } else { line }
+        }
+        .Signalled(number) => "it was stopped by signal $number",
+        .TimedOut => "it timed out",
+        .CouldNotRun(why) => "it could not run: $why",
+    }
+}
+
+/// Runs Git and returns the exact bytes it printed. Without `env` it's the user's own Git setup.
+priv fn git(cwd: str, env: Option<Vec<str>>, words: Vec<str>) -> Vec<u8> needs { Runner } fails { EngineError } {
+    let argv: Vec<str> = ["git"]
+    argv.append_cloned(words)
+    let ran = Runner.run(Request { argv: move argv, cwd: cwd.clone(), env: env.clone(), timeout_s: GIT_TIMEOUT_S })
+    if ran.outcome != .Exited(0) {
+        let name = words.get_cloned(0) ?? ""
+        fail EngineError { message: "git $name failed in $cwd: ${git_problem(ran)}" }
+    }
+    ran.stdout.clone()
+}
+
+priv fn git_line(cwd: str, words: Vec<str>) -> str needs { Runner } fails { EngineError } {
+    let text = std.text.from_utf8_lossy(git(cwd, .None, words)?)
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    text[..end].clone()
+}
+
+pub fn find_checkout(project: str) -> Checkout needs { Runner } fails { EngineError } {
+    let root = git_line(project, ["rev-parse", "--show-toplevel"])?
+    let prefix = git_line(project, ["rev-parse", "--show-prefix"])?
+    let end = if prefix.ends_with("/") { prefix.len() - 1 } else { prefix.len() }
+    Checkout { root: move root, prefix: prefix[..end].clone() }
+}
+
+/// Git pathspecs that leave out this program's own output files, when `out` is in the repository.
+pub fn without_output(root: str, out: str) -> Vec<str> {
+    let specs: Vec<str> = []
+    for name in OUT_FILES {
+        let path = std.path.join(out, name)
+        if path.starts_with("$root/") {
+            let inside = std.path.relative(root, path)
+            specs.push(":(top,exclude,literal)$inside")
+        }
+    }
+    specs
+}
+
+/// Refuses uncommitted changes: they would silently be missing from the upgrade.
+pub fn refuse_dirty(checkout: Checkout, out: str) needs { Runner } fails { EngineError } {
+    let words: Vec<str> = ["status", "--porcelain", "--untracked-files=all", "--", ":/"]
+    words.append_move(without_output(checkout.root, out))
+    let status = std.text.from_utf8_lossy(git(checkout.root, .None, words)?)
+    if status.trim() == "" { return }
+    fail EngineError {
+        message: "${checkout.root} has uncommitted changes. Commit or stash them first:\n${shorten(status, 1000)}",
+    }
+}
+
+/// Git in the copy never runs hooks or helpers that the project's code may have set up there.
+priv fn copy_git(copy: str, env: Vec<str>, words: Vec<str>) -> Vec<u8> needs { Runner } fails { EngineError } {
+    let safe: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    safe.append_cloned(words)
+    git(copy, .Some(env.clone()), safe)?
+}
+
+/// Copies the current commit to the new folder `copy`, without a way back to the user's checkout.
+pub fn copy_commit(checkout: Checkout, copy: str, env: Vec<str>) needs { Runner } fails { EngineError } {
+    let _ = git(checkout.root, .None, [
+        "clone", "--quiet", "--no-local", "--no-checkout", "--no-tags", "--depth=1", "--", checkout.root.clone(), copy.clone(),
+    ])?
+    let _ = copy_git(copy, env, ["remote", "remove", "origin"])?
+    restore_copy(copy, env)?
+}
+
+/// Puts the copy back to the commit: no changes, no new files, no ignored files.
+pub fn restore_copy(copy: str, env: Vec<str>) needs { Runner } fails { EngineError } {
+    let _ = copy_git(copy, env, ["reset", "--quiet", "--hard", "HEAD"])?
+    let _ = copy_git(copy, env, ["clean", "--quiet", "-ffdx"])?
+}
+
+pub struct Changes {
+    /// Applies with `git apply` from the root of the repository.
+    pub patch: Vec<u8>
+    /// Files outside the project that changed too. They aren't in the patch.
+    pub outside: Vec<str>
+}
+
+/// The project's changes since the commit.
+pub fn read_changes(checkout: Checkout, copy: str, env: Vec<str>, out: str) -> Changes needs { Runner } fails { EngineError } {
+    let _ = copy_git(copy, env, ["add", "--all", "--", ":/"])?
+    let prefix = checkout.prefix
+    let words: Vec<str> = [
+        "diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--",
+    ]
+    words.push(if prefix == "" { ":/" } else { ":(top,literal)$prefix" })
+    words.append_move(without_output(checkout.root, out))
+    let patch = copy_git(copy, env, words)?
+    let outside: Vec<str> = []
+    if prefix != "" {
+        let names = copy_git(copy, env, [
+            "diff", "--cached", "--name-only", "--no-renames", "HEAD", "--", ":/", ":(top,exclude,literal)$prefix",
+        ])?
+        for name in std.text.from_utf8_lossy(names).lines() {
+            if name != "" { outside.push("$name") }
+        }
+    }
+    Changes { patch: move patch, outside: move outside }
+}

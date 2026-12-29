@@ -4,8 +4,45 @@ pub fn version_line() -> str {
     "blood-transfuse 0.1.0\n"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(version_line())?
+priv fn status_line(status: Status, out: str) -> str {
+    let what = match status {
+        .UpToDate => "up to date, nothing to do",
+        .Clean => "clean: the upgraded project checks and passes its tests",
+        .NeedsWork => "needs work: see the report",
+    }
+    "$what. Results are in $out\n"
+}
+
+/// The program after its arguments are known. Returns the exit status.
+pub fn run_cli(args: Vec<str>) -> u8 needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    try {
+        match parse_args(args)? {
+            .ShowHelp => std.sys.Stdio.write_out(HELP)?,
+            .ShowVersion => std.sys.Stdio.write_out(version_line())?,
+            .Run(options) => {
+                let report = run_upgrade(options)?
+                std.sys.Stdio.write_out(status_line(report.status, options.out))?
+            }
+        }
+        0
+    } catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("blood-transfuse: $message\nRun blood-transfuse --help for the options.")
+            2
+        }
+        EngineError { message } => {
+            std.sys.Stdio.eprintln("blood-transfuse: $message")
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("blood-transfuse: could not write to $path: $kind")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Runner.Live } { run_cli(std.os.args()) }
 }
 
 test "names itself" {

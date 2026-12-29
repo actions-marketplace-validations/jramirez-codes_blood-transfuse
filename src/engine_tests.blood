@@ -1,0 +1,316 @@
+namespace transfuse
+
+/// Plays the compiler. `<command>.sh` beside it, when there is one, says what a command does; `all.sh`
+/// runs first. By default everything passes, and `rewrite` moves the pin.
+const FAKE_BLOOD: str = r#"#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/calls"
+env > "$here/env"
+name=$1
+[ "$name" = --json ] && name=$2
+[ -f "$here/all.sh" ] && . "$here/all.sh"
+if [ -f "$here/$name.sh" ]; then . "$here/$name.sh"; exit; fi
+case $name in
+test) tests '"Complete"' ;;
+rewrite) move_pin; echo '{"ok":true,"files":[]}' ;;
+esac
+"#
+
+/// What the scripts can call: `tests STOP` prints a run of the one test `app.one`.
+const FAKE_HELPERS: str = r#"
+tests() {
+  passed=0; failed=1; code=1
+  [ "$1" = '"Complete"' ] && passed=1 && failed=0 && code=0
+  echo "{\"choices\":[{\"name\":\"app.one\",\"refusal\":\"\",\"observation\":{\"stop\":$1,\"detail\":\"what it said\"}}],\"exclusions\":[],\"refusals\":[],\"picked\":1,\"passed\":$passed,\"failed\":$failed,\"skipped\":0,\"refused\":0,\"omitted\":0,\"exit_code\":$code}"
+  exit $code
+}
+move_pin() {
+  for f in package.blood workspace.blood; do
+    [ -f $f ] && sed -i 's/0\.0\.9/0.0.10/' $f
+  done
+  return 0
+}
+"#
+
+const PACKAGE: str = "Package {\n    name: \"app\"\n    toolchain: \"0.0.9\"\n}\n"
+
+/// Asks the runner below for everything but downloads.
+layer Runner.NoNetwork: Runner needs { Runner } {
+    fn run(request: Request) -> Ran {
+        if request.argv.get_cloned(0) != .Some("curl") { return Runner.run(request) }
+        Ran { outcome: .Exited(0), stdout: std.bytes.of_str("https://github.com/anomalyco/blood/releases/tag/v0.0.10") }
+    }
+}
+
+bundle EngineTest = { std.sys.Host, Runner.Live, Runner.NoNetwork }
+
+struct Bench {
+    dir: str
+    repo: str
+    options: Options
+}
+
+priv fn put(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn bench_git(repo: str, words: Vec<str>) -> str needs { Runner } {
+    let argv: Vec<str> = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"]
+    argv.append_cloned(words)
+    let ran = Runner.run(Request { argv: move argv, cwd: repo.clone(), timeout_s: 60 })
+    assert ran.outcome == .Exited(0)
+    std.text.from_utf8_lossy(ran.stdout)
+}
+
+/// A repository with one commit, the project in `folder` ("" for the root), and two fake compilers.
+priv fn bench(dir: str, folder: str, package: str) -> Bench needs { Runner, std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let repo = std.path.join(dir, "repo")
+    let project = std.path.join(repo, folder)
+    std.sys.Fs.make_dir_all(repo)?
+    put(std.path.join(project, "package.blood"), package, 420)?
+    put(std.path.join(project, "app.blood"), "namespace app\n", 420)?
+    put(std.path.join(repo, ".gitignore"), "ignored\n", 420)?
+    let _ = bench_git(repo, ["init", "--quiet"])
+    let _ = bench_git(repo, ["add", "--all"])
+    let _ = bench_git(repo, ["commit", "--quiet", "-m", "one"])
+    let toolchains = std.path.join(dir, "toolchains")
+    for version in ["0.0.9", "0.0.10"] {
+        put("$toolchains/$version/blood", FAKE_BLOOD, 493)?
+        put("$toolchains/$version/all.sh", FAKE_HELPERS, 420)?
+    }
+    Bench {
+        dir: dir.clone(),
+        repo: move repo,
+        options: Options {
+            project: move project,
+            to: parse_version("0.0.10"),
+            out: std.path.join(dir, "out"),
+            timeout_s: 20,
+            toolchains: .Some(move toolchains),
+        },
+    }
+}
+
+/// What `command` does with compiler `version`, as shell code.
+priv fn on(b: Bench, version: str, command: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    put("${b.dir}/toolchains/$version/$command.sh", script, 420)?
+}
+
+priv fn result(b: Bench, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(b.options.out, name))?
+}
+
+priv fn calls(b: Bench, version: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${b.dir}/toolchains/$version/calls") ?? ""
+}
+
+priv fn refusal(b: Bench) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    try {
+        let _ = run_upgrade(b.options)?
+        "nothing was refused"
+    } catch {
+        UsageError { message } => "usage: $message"
+        EngineError { message } => "engine: $message"
+    }
+}
+
+priv fn names(failures: Vec<Failure>) -> str {
+    let all: Vec<str> = []
+    for f in failures { all.push("${f.command}:${f.test_name ?? "whole"}") }
+    std.text.join(all, ",")
+}
+
+test "engine: a clean upgrade" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean
+        assert !report.pin_held
+        assert calls(b, "0.0.9") == "check\n--json test\n"
+        assert calls(b, "0.0.10") == "pkg update\n--json rewrite --to 0.0.10 --from 0.0.9 --apply --allow-dirty\nlint --fix\ncheck\n--json test\n"
+        assert result(b, "report.json")?.contains("\"status\": \"clean\"")
+        assert result(b, "pr_body.md")?.contains("from 0.0.9 to 0.0.10")
+
+        // The checkout is untouched, and the patch applies to it.
+        assert bench_git(b.repo, ["status", "--porcelain", "--ignored"]) == ""
+        let _ = bench_git(b.repo, ["apply", std.path.join(b.options.out, "changes.patch")])
+        assert std.sys.Fs.read_text(std.path.join(b.repo, "package.blood"))? == PACKAGE.replace("0.0.9", "0.0.10")
+    }
+}
+
+test "engine: a project in a subfolder of a detached checkout" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "tools/my app", PACKAGE)?
+        let _ = bench_git(b.repo, ["checkout", "--quiet", "--detach"])
+        on(b, "0.0.10", "lint", "echo x > ../elsewhere")?
+        let report = run_upgrade(b.options)?
+        assert report.project == "tools/my app"
+        assert result(b, "changes.patch")?.contains("+++ b/tools/my app/package.blood")
+        assert !result(b, "changes.patch")?.contains("elsewhere")
+        assert report.manual_work.len() == 1
+        assert report.manual_work[0].path == "tools/elsewhere"
+        let _ = bench_git(b.repo, ["apply", std.path.join(b.options.out, "changes.patch")])
+    }
+}
+
+test "engine: files written by tests are not in the patch, binary and new files are" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.9", "test", "echo old > from_old_tests; echo old > ignored; echo broken > app.blood; tests '\"Complete\"'")?
+        on(b, "0.0.10", "test", "echo new > from_new_tests; tests '\"Complete\"'")?
+        on(b, "0.0.10", "lint", "[ -f ignored ] && exit 2; printf '\\000\\377\\001' > data.bin; printf 'caf\\351\\n' > latin1")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean
+        let patch = std.sys.Fs.read(std.path.join(b.options.out, "changes.patch"))?
+        let text = std.text.from_utf8_lossy(patch)
+        assert !text.contains("_tests") && !text.contains("app.blood")
+        let _ = bench_git(b.repo, ["apply", std.path.join(b.options.out, "changes.patch")])
+        assert std.sys.Fs.read(std.path.join(b.repo, "data.bin"))?.view_of() == b"\x00\xff\x01"
+        assert std.sys.Fs.read(std.path.join(b.repo, "latin1"))?.view_of() == b"caf\xe9\n"
+    }
+}
+
+test "engine: already up to date runs nothing" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE.replace("0.0.9", "0.0.10"))?
+        b.options.to = .None
+        let report = run_upgrade(b.options)?
+        assert report.status == .UpToDate
+        assert report.to == "0.0.10"
+        assert calls(b, "0.0.9") == "" && calls(b, "0.0.10") == ""
+        assert result(b, "changes.patch")? == ""
+        assert result(b, "report.json")?.contains("\"status\": \"up_to_date\"")
+    }
+}
+
+test "engine: a failure that was there before and a new one" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "test", "tests '\"Failed\"'")?
+        let fresh = run_upgrade(b.options)?
+        assert fresh.status == .NeedsWork
+        assert names(fresh.failures.new) == "test:app.one"
+
+        on(b, "0.0.9", "test", "tests '\"Failed\"'")?
+        let old = run_upgrade(b.options)?
+        assert old.status == .NeedsWork
+        assert names(old.failures.new) == ""
+        assert names(old.failures.already_failing) == "test:app.one"
+        assert result(b, "pr_body.md")?.contains("app.one")
+    }
+}
+
+test "engine: goes on after failing steps and records them" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "pkg", "echo no network >&2; exit 1")?
+        on(b, "0.0.10", "check", "echo refused >&2; exit 1")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert report.commands.len() == 7
+        assert report.commands[2].command == "pkg update"
+        assert report.commands[2].exit_code == .Some(1)
+        assert report.commands[2].output == "no network"
+        assert names(report.failures.new) == "check:whole"
+    }
+}
+
+test "engine: a held pin needs work" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "rewrite", r#"echo '{"ok":true,"notes":[{"path":"app.blood","line":3,"col":4,"symbol":"std.x","message":"do it"}]}'"#)?
+        let report = run_upgrade(b.options)?
+        assert report.pin_held
+        assert report.status == .NeedsWork
+        assert report.manual_work.len() == 1 && report.manual_work[0].message == "do it"
+    }
+}
+
+test "engine: a timeout is not judged, and later steps still run" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.timeout_s = 1
+        on(b, "0.0.10", "check", "sleep 30")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert report.commands[5].outcome == "timed_out" && report.commands[5].exit_code == .None
+        assert names(report.failures.not_judged) == "check:whole"
+        assert report.commands[6].exit_code == .Some(0)
+    }
+}
+
+test "engine: blood commands get no tokens" {
+    provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GITHUB_TOKEN", "secret-1")?.set("MY_KEY", "secret-2")?), EngineTest } {
+        assert std.sys.Env.var("GITHUB_TOKEN") == .Some("secret-1")
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let _ = run_upgrade(b.options)?
+        for version in ["0.0.9", "0.0.10"] {
+            let env = std.sys.Fs.read_text("${b.dir}/toolchains/$version/env")?
+            assert !env.contains("secret") && !env.contains("GITHUB")
+            assert env.contains("BLOOD_TOOLCHAIN=local\n") && env.contains("BLOOD_TOOLCHAIN_AUTO=0\n")
+            assert !env.contains("HOME=${std.sys.Env.var("HOME") ?? "/"}\n")
+        }
+    }
+}
+
+test "engine: refuses a dirty checkout, but not for its own output" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.out = std.path.join(b.repo, ".blood-transfuse")
+        assert run_upgrade(b.options)?.status == .Clean
+        assert run_upgrade(b.options)?.status == .Clean
+        assert !result(b, "changes.patch")?.contains(".blood-transfuse")
+
+        put(std.path.join(b.repo, "new file"), "x", 420)?
+        let said = refusal(b)
+        assert said.starts_with("engine: ") && said.contains("has uncommitted changes") && said.contains("new file")
+    }
+}
+
+test "engine: refuses what it can't upgrade" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", "Package { name: \"app\" }\n")?
+        assert refusal(b).starts_with("usage: the project has no `toolchain:` pin")
+        b.options.from = parse_version("0.0.9")
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean && !report.pin_held
+        b.options.from = parse_version("0.0.11")
+        assert refusal(b).contains("newer than --to")
+        b.options.project = std.path.join(b.dir, "out")
+        assert refusal(b).contains("not a git repository")
+    }
+}
+
+test "engine: exit statuses" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, Runner.Live } {
+        assert run_cli(["--help"]) == 0
+        assert run_cli(["--version"]) == 0
+        assert run_cli(["--nope"]) == 2
+        assert run_cli(["/no/such/folder", "--from", "0.0.9", "--to", "0.0.10"]) == 1
+    }
+}

@@ -1,0 +1,261 @@
+namespace transfuse
+
+const MAX_OUTPUT: u64 = 4000
+
+/// The whole environment of a `blood` command. The project's code sees it, so it's a fixed list
+/// and nothing else of the caller's environment, such as tokens, gets in.
+pub fn blood_env(path: str, cc: Option<str>, home: str, tmp: str) -> Vec<str> {
+    let env: Vec<str> = [
+        "PATH=$path", "HOME=$home", "TMPDIR=$tmp", "LANG=C.UTF-8", "BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0",
+        "GIT_TERMINAL_PROMPT=0",
+    ]
+    if cc is .Some(program) { env.push("BLOOD_CC=$program") }
+    env
+}
+
+/// What a project says about its compiler: the text of its pin, if it has one.
+priv fn read_pin(project: str) -> Option<str> needs { std.sys.Fs } fails { EngineError } {
+    let found = false
+    for name in ["workspace.blood", "package.blood"] {
+        let path = std.path.join(project, name)
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { kind, .. } => fail EngineError { message: "could not read $name: $kind" },
+            std.Malformed { .. } => fail EngineError { message: "$name is not UTF-8 text" },
+        }
+        found = true
+        let pin = find_pin(text)
+        if pin.is_some() { return pin }
+    }
+    if !found { fail EngineError { message: "the committed project has no workspace.blood or package.blood" } }
+    .None
+}
+
+/// The version to upgrade from: `--from`, or else the project's pin.
+pub fn starting_version(given: Option<semver.Version>, pin: Option<str>) -> semver.Version fails { UsageError, EngineError } {
+    if given is .Some(version) { return version.clone() }
+    let .Some(text) = pin else {
+        fail UsageError { message: "the project has no `toolchain:` pin, so pass the version it uses now with --from" }
+    }
+    let .Some(version) = parse_version(text) else {
+        fail EngineError { message: "the project's pin \"$text\" is not a version like 0.0.26, so pass --from" }
+    }
+    version
+}
+
+struct Finished {
+    phase: Phase
+    command: str
+    toolchain: str
+    ran: Ran
+}
+
+pub fn outcome_name(outcome: Outcome) -> str {
+    match outcome {
+        .Exited(_) => "exited",
+        .Signalled(_) => "signalled",
+        .TimedOut => "timed_out",
+        .CouldNotRun(_) => "could_not_run",
+    }
+}
+
+priv fn output_text(f: Finished) -> str {
+    if f.ran.outcome is .CouldNotRun(why) { return "$why" }
+    if f.command == "test" {
+        return if has_no_tests(f.ran) { "no tests" } else { readable_test_output(f.ran) }
+    }
+    let text = std.text.from_utf8_lossy(f.ran.stderr)
+    text.push(std.text.from_utf8_lossy(f.ran.stdout))
+    text.trim()
+}
+
+priv fn command_report(f: Finished) -> CommandReport {
+    CommandReport {
+        phase: f.phase,
+        command: f.command.clone(),
+        toolchain: f.toolchain.clone(),
+        outcome: outcome_name(f.ran.outcome),
+        exit_code: if f.ran.outcome is .Exited(code) { .Some(code) } else { .None },
+        duration_ms: f.ran.duration_ms,
+        output: shorten(output_text(f), MAX_OUTPUT),
+    }
+}
+
+/// `Clean` needs proof: every step worked, nothing is left to do, and the upgraded project checks
+/// and passes its tests.
+pub fn status_of(commands: Vec<CommandReport>, failures: Failures, pin_held: bool, manual: u64) -> Status {
+    if pin_held || manual > 0 || !failures.new.is_empty() || !failures.not_judged.is_empty() { return .NeedsWork }
+    let after: u64 = 0
+    for c in commands {
+        if c.phase == .Before { continue }
+        // `blood lint` exits with 1 when warnings are left, and with 2 when it failed.
+        let fine = c.exit_code == .Some(0)
+            || c.command == "lint --fix" && c.exit_code == .Some(1)
+            || c.command == "test" && c.exit_code == .Some(2) && c.output == "no tests"
+        if !fine { return .NeedsWork }
+        if c.phase == .After { after += 1 }
+    }
+    if after == 2 { .Clean } else { .NeedsWork }
+}
+
+struct Lab {
+    /// The project in the copy, where commands run.
+    project: str
+    env: Vec<str>
+    timeout_s: u64
+}
+
+/// Runs one `blood` command in the copy. `name` is how the report calls it.
+priv fn blood(lab: Lab, phase: Phase, program: str, version: str, name: str, words: Vec<str>) -> Finished needs { Runner, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Blood $version: blood $name")
+    let argv: Vec<str> = [program.clone()]
+    argv.append_cloned(words)
+    let ran = Runner.run(Request {
+        argv: move argv,
+        cwd: lab.project.clone(),
+        env: .Some(lab.env.clone()),
+        timeout_s: lab.timeout_s,
+    })
+    Finished { phase, command: name.clone(), toolchain: version.clone(), ran: move ran }
+}
+
+priv fn add_failures(mut all: Failures, more: Failures) {
+    all.new.append_cloned(more.new)
+    all.already_failing.append_cloned(more.already_failing)
+    all.fixed.append_cloned(more.fixed)
+    all.not_judged.append_cloned(more.not_judged)
+}
+
+priv fn io_error(what: str, e: std.sys.IoError) -> EngineError {
+    EngineError { message: "$what ${e.path}: ${e.kind}" }
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { EngineError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail io_error("could not create", e) }
+}
+
+priv fn write_results(out: str, patch: [u8], report: Report) needs { std.sys.Fs } fails { EngineError } {
+    make_dir(out)?
+    try {
+        std.sys.Fs.write_atomic(std.path.join(out, "changes.patch"), patch)?
+        std.sys.Fs.write_atomic(std.path.join(out, "report.json"), report_json(report))?
+        std.sys.Fs.write_atomic(std.path.join(out, "pr_body.md"), pr_body(report))?
+    } catch { e => fail io_error("could not write", e) }
+}
+
+/// Does the whole upgrade in `work`, an empty folder, and writes the results to `out`.
+priv fn upgrade_in(work: str, options: Options, project: str, out: str) -> Report needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { UsageError, EngineError } {
+    let checkout = find_checkout(project)?
+    refuse_dirty(checkout, out)?
+
+    let copy = std.path.join(work, "copy")
+    let home = std.path.join(work, "home")
+    let tmp = std.path.join(work, "tmp")
+    make_dir(home)?
+    make_dir(tmp)?
+    let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let env = blood_env(path, std.sys.Env.var("BLOOD_CC"), home, tmp)
+    copy_commit(checkout, copy, env)?
+    let lab = Lab {
+        project: if checkout.prefix == "" { copy.clone() } else { std.path.join(copy, checkout.prefix) },
+        env: env.clone(),
+        timeout_s: options.timeout_s,
+    }
+
+    let pin = read_pin(lab.project)?
+    let from = starting_version(options.from, pin)?
+    let to = if options.to is .Some(version) { version.clone() } else { latest_release(work)? }
+    if options.to.is_some() && from > to {
+        fail UsageError { message: "the project is on $from, which is newer than --to $to" }
+    }
+    let report = Report {
+        status: .UpToDate,
+        from: "$from",
+        to: "$to",
+        project: if checkout.prefix == "" { "." } else { checkout.prefix.clone() },
+    }
+    if from >= to {
+        write_results(out, [], report)?
+        return report
+    }
+
+    let toolchains = options.toolchains ?? std.path.join(work, "toolchains")
+    let toolchains = absolute(toolchains)?
+    let old = ensure_toolchain(toolchains, from)?
+    let new = ensure_toolchain(toolchains, to)?
+
+    let check_before = blood(lab, .Before, old, report.from, "check", ["check"])
+    let test_before = blood(lab, .Before, old, report.from, "test", ["--json", "test"])
+    restore_copy(copy, env)?
+
+    let update = blood(lab, .Upgrade, new, report.to, "pkg update", ["pkg", "update"])
+    let rewrite = blood(lab, .Upgrade, new, report.to, "rewrite", [
+        "--json", "rewrite", "--to", report.to.clone(), "--from", report.from.clone(), "--apply", "--allow-dirty",
+    ])
+    let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["lint", "--fix"])
+    // Before the tests run again, so that no file they write ends up in the patch.
+    let changes = read_changes(checkout, copy, env, out)?
+    if pin.is_some() {
+        let now = read_pin(lab.project)?
+        report.pin_held = now.is_none() || parse_version(now ?? "") != .Some(to.clone())
+    }
+
+    let check_after = blood(lab, .After, new, report.to, "check", ["check"])
+    let test_after = blood(lab, .After, new, report.to, "test", ["--json", "test"])
+
+    for c in [compare_whole("check", check_before.ran, check_after.ran, ""), compare_tests(test_before.ran, test_after.ran)] {
+        report.comparisons.push(ComparisonReport { command: c.command.clone(), method: c.method, note: c.note.clone() })
+        add_failures(mut report.failures, c.failures)
+    }
+    report.manual_work = manual_work(rewrite.ran)
+    for name in changes.outside {
+        report.manual_work.push(ManualWork {
+            path: "$name",
+            message: "changed too, but it is outside the project, so it is not in the patch",
+        })
+    }
+    for f in [move check_before, move test_before, move update, move rewrite, move lint, move check_after, move test_after] {
+        report.commands.push(command_report(f))
+    }
+    report.status = status_of(report.commands, report.failures, report.pin_held, report.manual_work.len())
+    write_results(out, changes.patch, report)?
+    report
+}
+
+/// `path` from the current folder.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    let here = try { std.sys.Fs.resolve(".")? } catch { e => fail io_error("could not find the current folder", e) }
+    std.path.normalize(std.path.join(here, path))
+}
+
+/// Creates a new folder that only this user can read.
+priv fn make_work_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { EngineError } {
+    let base = absolute(std.sys.temp_dir())?
+    for _ in 0..100 {
+        let path = std.path.join(base, "blood-transfuse-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+        try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            return path
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            e => fail io_error("could not create", e),
+        }
+    }
+    fail EngineError { message: "could not create a temporary folder in $base" }
+}
+
+/// Upgrades a copy of the project and writes the patch, the report and the pull request text.
+pub fn run_upgrade(options: Options) -> Report needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UsageError, EngineError } {
+    let project = absolute(options.project)?
+    let out = absolute(options.out)?
+    let work = make_work_dir()?
+    defer remove_work_dir(work)
+    upgrade_in(work, options, project, out)?
+}
+
+priv fn remove_work_dir(work: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(work)? } catch {
+        e => std.sys.Stdio.eprintln("could not remove the temporary folder $work: ${e.kind}")
+    }
+}
