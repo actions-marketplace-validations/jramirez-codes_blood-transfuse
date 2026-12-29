@@ -185,6 +185,27 @@ test "report: a held pin claims no reason" {
     assert !body.contains("because")
 }
 
+test "report: unapplied lint fixes are mentioned, not counted as failures" {
+    let closing = "\n\nEverything else is in report.json."
+    let cases: Vec<(u64, str)> = [
+        (0, ""),
+        (1, "blood lint --fix left 1 automatic fix unapplied. This does not count as a failure, and running it again or fixing it by hand is optional."),
+        (2, "blood lint --fix left 2 automatic fixes unapplied. This does not count as a failure, and running it again or fixing them by hand is optional."),
+    ]
+    for status in [Status.Clean, Status.NeedsWork] {
+        for (count, sentence) in cases {
+            let report = report_sample(status)
+            report.lint_unapplied = count
+            let body = pr_body(report)
+            if count == 0 {
+                assert !body.contains("unapplied")
+            } else {
+                assert body.contains("\n\n$sentence$closing")
+            }
+        }
+    }
+}
+
 test "report: invisible characters are dropped" {
     let report = report_sample(.NeedsWork)
     report.failures.fixed.push(
