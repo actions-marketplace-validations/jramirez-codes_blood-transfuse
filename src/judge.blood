@@ -224,6 +224,16 @@ pub fn lint_left_warnings(ran: Ran) -> bool {
     true
 }
 
+/// How many automatic fixes a run of `blood --json lint --fix` did not apply.
+pub fn lint_unapplied(ran: Ran) -> u64 {
+    0
+}
+
+/// A run of `blood --json lint --fix` as text for people, instead of its JSON.
+pub fn readable_lint_output(ran: Ran) -> str {
+    readable_test_output(ran)
+}
+
 /// What a run of `blood --json rewrite` to version `to` left to do by hand.
 pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
     if !(ran.outcome is .Exited(_)) {

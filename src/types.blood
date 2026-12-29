@@ -127,4 +127,6 @@ pub struct Report {
     pub comparisons: Vec<ComparisonReport> = []
     pub failures: Failures = Failures {}
     pub manual_work: Vec<ManualWork> = []
+    /// Automatic fixes that `blood lint --fix` knows about but did not apply. Not a failure.
+    pub lint_unapplied: u64 = 0
 }

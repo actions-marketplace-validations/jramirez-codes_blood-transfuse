@@ -65,6 +65,7 @@ priv fn output_text(f: Finished) -> str {
     if f.command == "test" {
         return if has_no_tests(f.ran) { "no tests" } else { readable_test_output(f.ran) }
     }
+    if f.command == "lint --fix" { return readable_lint_output(f.ran) }
     let text = std.text.from_utf8_lossy(f.ran.stderr)
     text.push(std.text.from_utf8_lossy(f.ran.stdout))
     text.trim()
@@ -227,6 +228,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
             message: "changed too, but it is outside the project, so it is not in the patch",
         })
     }
+    report.lint_unapplied = lint_unapplied(lint.ran)
     for f in [move check_before, move test_before, move update, move rewrite, move lint, move check_after, move test_after] {
         report.commands.push(command_report(f))
     }
