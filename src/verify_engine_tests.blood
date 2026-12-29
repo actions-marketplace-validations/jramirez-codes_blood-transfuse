@@ -1,7 +1,7 @@
 namespace transfuse
 
 /// A verify command made of `words`, which the report calls by the words joined with spaces.
-priv fn verify_words(words: Vec<str>) -> VerifyCommand {
+priv fn verify_given(words: Vec<str>) -> VerifyCommand {
     VerifyCommand { line: std.text.join(words, " "), words: words.clone() }
 }
 
@@ -25,7 +25,7 @@ priv fn verify_break_one(b: Bench, version: str) needs { std.sys.Fs } fails { st
 }
 
 priv fn verify_three() -> Vec<VerifyCommand> {
-    [verify_words(["blood", "build", "one"]), verify_words(["blood", "build", "two"]), verify_words(["blood", "build", "three"])]
+    [verify_given(["blood", "build", "one"]), verify_given(["blood", "build", "two"]), verify_given(["blood", "build", "three"])]
 }
 
 test "verify engine: commands that pass before and after" {
@@ -33,7 +33,7 @@ test "verify engine: commands that pass before and after" {
         let t = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
-        b.options.verify = [verify_words(["blood", "build", "x"]), verify_words(["true"])]
+        b.options.verify = [verify_given(["blood", "build", "x"]), verify_given(["true"])]
         let report = run_upgrade(b.options)?
         assert report.status == .Clean
         assert calls(b, "0.0.9") == "pkg fetch\ncheck\n--json test\nbuild x\n"
@@ -56,7 +56,7 @@ test "verify engine: new, old and fixed failures" {
         let t = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
-        b.options.verify = [verify_words(["blood", "build", "x"])]
+        b.options.verify = [verify_given(["blood", "build", "x"])]
 
         on(b, "0.0.10", "build", "echo broke; exit 3")?
         let fresh = run_upgrade(b.options)?
@@ -83,7 +83,7 @@ test "verify engine: a timeout is not judged" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
         b.options.timeout_s = 1
-        b.options.verify = [verify_words(["blood", "build", "x"])]
+        b.options.verify = [verify_given(["blood", "build", "x"])]
         on(b, "0.0.10", "build", "sleep 30")?
         let report = run_upgrade(b.options)?
         assert report.status == .NeedsWork
@@ -98,7 +98,7 @@ test "verify engine: a program that can't be started is not judged" {
         let t = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
-        b.options.verify = [verify_words(["./no-such-program"])]
+        b.options.verify = [verify_given(["./no-such-program"])]
         let report = run_upgrade(b.options)?
         assert report.status == .NeedsWork
         assert report.commands[3].outcome == "could_not_run"
@@ -151,7 +151,7 @@ test "verify engine: no baseline" {
         let t = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
-        b.options.verify = [verify_words(["blood", "build", "x"])]
+        b.options.verify = [verify_given(["blood", "build", "x"])]
         on(b, "0.0.9", "pkg", "echo 'pkg: no network' >&2; exit 1")?
         on(b, "0.0.10", "build", "exit 3")?
         let report = run_upgrade(b.options)?
@@ -168,7 +168,7 @@ test "verify engine: blood is the compiler of the phase" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
         verify_script(b, "probe.sh", "blood build script")?
-        b.options.verify = [verify_words(["./probe.sh"]), verify_words(["blood", "build", "word"])]
+        b.options.verify = [verify_given(["./probe.sh"]), verify_given(["blood", "build", "word"])]
         let report = run_upgrade(b.options)?
         assert report.status == .Clean
         assert calls(b, "0.0.9").ends_with("--json test\nbuild script\nbuild word\n")
@@ -182,7 +182,7 @@ test "verify engine: files the commands write are not in the patch" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
         verify_script(b, "write.sh", "echo changed > app.blood; echo new > made_by_command")?
-        b.options.verify = [verify_words(["./write.sh"])]
+        b.options.verify = [verify_given(["./write.sh"])]
         let report = run_upgrade(b.options)?
         assert report.status == .Clean && report.manual_work.is_empty()
         let patch = result(b, "changes.patch")?
@@ -197,7 +197,7 @@ test "verify engine: commands run in the project's folder" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "tools/my app", PACKAGE)?
         verify_script(b, "where.sh", r#"pwd > "$1""#)?
-        b.options.verify = [verify_words(["./where.sh", "${b.dir}/where"])]
+        b.options.verify = [verify_given(["./where.sh", "${b.dir}/where"])]
         let report = run_upgrade(b.options)?
         assert report.status == .Clean
         assert std.sys.Fs.read_text("${b.dir}/where")?.ends_with("/copy/tools/my app\n")
@@ -211,7 +211,7 @@ test "verify engine: commands get no tokens" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
         verify_script(b, "env.sh", r#"env > "$1""#)?
-        b.options.verify = [verify_words(["./env.sh", "${b.dir}/seen_env"])]
+        b.options.verify = [verify_given(["./env.sh", "${b.dir}/seen_env"])]
         assert run_upgrade(b.options)?.status == .Clean
         let env = std.sys.Fs.read_text("${b.dir}/seen_env")?
         assert !env.contains("secret") && !env.contains("GITHUB")
@@ -232,7 +232,7 @@ test "verify engine: no shell reads the words" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
         verify_script(b, "word.sh", r#"printf '%s' "$2" > "$1""#)?
-        b.options.verify = [verify_words(["./word.sh", "${b.dir}/word", r"$HOME;x"])]
+        b.options.verify = [verify_given(["./word.sh", "${b.dir}/word", r"$HOME;x"])]
         assert run_upgrade(b.options)?.status == .Clean
         assert std.sys.Fs.read_text("${b.dir}/word")? == r"$HOME;x"
     }
@@ -244,7 +244,7 @@ test "verify engine: a toolchains folder with a colon is refused" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = bench(t.path(), "", PACKAGE)?
         b.options.toolchains = .Some(std.path.join(b.dir, "tool:chains"))
-        b.options.verify = [verify_words(["true"])]
+        b.options.verify = [verify_given(["true"])]
         let said = refusal(b)
         assert said.starts_with("usage: ") && said.contains("--verify can't put the compiler on PATH")
     }
