@@ -3,16 +3,21 @@ namespace transfuse
 /// Keeps the start and the end of `text`, together at most `max` bytes, with a line between them
 /// that says how much was left out.
 pub fn shorten(text: str, max: u64) -> str {
-    let _ = max
-    text.clone()
+    if text.len() <= max { return text.clone() }
+    let head = text.floor_char_boundary(max * 2 / 5)
+    let tail = text.len() - max * 3 / 5
+    while !text.is_char_boundary(tail) {
+        tail += 1
+    }
+    let out = text[0..head].clone()
+    out.push("\n… ${tail - head} bytes left out …\n")
+    out.push(text[tail..text.len()])
+    out
 }
 
 /// The text of `report.json`.
 pub fn report_json(report: Report) -> str {
-    std.json.encode_pretty(report)
-}
-
-/// The text of `pr_body.md`. Text from the project and its tools is untrusted.
-pub fn pr_body(report: Report) -> str {
-    report.from.clone()
+    let out = std.json.encode_pretty(report)
+    out.push("\n")
+    out
 }
