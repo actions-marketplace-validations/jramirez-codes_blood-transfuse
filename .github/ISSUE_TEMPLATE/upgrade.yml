@@ -1,0 +1,59 @@
+name: A project didn't upgrade well
+description: The run finished, but it left work that it could have done, or got something wrong
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Work left to do by hand is normal. This form is for work that you think the bot could have done, for wrong changes, and for failures sorted wrongly.
+
+        **Issues are public.** Remove tokens, private code, names and paths from everything you paste. `report.json` can quote your project's code and test output.
+  - type: input
+    id: project
+    attributes:
+      label: Project
+      description: A link to the project or the pull request, only if it is public and you want to share it
+  - type: input
+    id: version
+    attributes:
+      label: blood-transfuse version
+      description: The tag or commit in your workflow, or what `blood-transfuse --version` says
+    validations:
+      required: true
+  - type: input
+    id: from
+    attributes:
+      label: Blood version before
+      placeholder: 0.0.25
+    validations:
+      required: true
+  - type: input
+    id: to
+    attributes:
+      label: Blood version after
+      placeholder: 0.0.26
+    validations:
+      required: true
+  - type: textarea
+    id: wrong
+    attributes:
+      label: What did it leave or get wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: What did you change by hand?
+      description: A small before and after helps most
+  - type: textarea
+    id: report
+    attributes:
+      label: report.json
+      description: From the run's `blood-transfuse` artifact, or the `--out` folder. Remove anything private first.
+      render: json
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Private data
+      options:
+        - label: I removed everything private from this issue.
+          required: true

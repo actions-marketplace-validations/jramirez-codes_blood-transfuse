@@ -1,0 +1,66 @@
+name: Bug
+description: blood-transfuse failed, or did something it should not do
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** Remove tokens, private code, names and paths from everything you paste. `report.json` and the log can quote your project's code and test output.
+
+        For a security problem, don't open an issue. See [SECURITY.md](https://github.com/jramirez-codes/blood-transfuse/blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: blood-transfuse version
+      description: The tag or commit in your workflow, or what `blood-transfuse --version` says
+    validations:
+      required: true
+  - type: input
+    id: from
+    attributes:
+      label: Blood version before
+      placeholder: 0.0.25
+    validations:
+      required: true
+  - type: input
+    id: to
+    attributes:
+      label: Blood version to upgrade to
+      placeholder: 0.0.26
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did it run?
+      options:
+        - GitHub Actions, the upgrade job
+        - GitHub Actions, the publish job
+        - On my own machine
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The log of the failed step, or what the program printed. Remove anything private first.
+      render: text
+  - type: textarea
+    id: report
+    attributes:
+      label: report.json
+      description: From the run's `blood-transfuse` artifact, or the `--out` folder. There is none if the upgrade stopped early. Remove anything private first.
+      render: json
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Private data
+      options:
+        - label: I removed everything private from this issue.
+          required: true
