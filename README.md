@@ -13,7 +13,7 @@
 the official migrations, tests the project before and after, and shows which failures are new.
 
 > [!NOTE]
-> **Early days.** Blood is pre-alpha and this is a first release. Read [what to expect](#what-to-expect) before you set it up.
+> **Early days.** Blood is pre-alpha and these are its first releases. Read [what to expect](#what-to-expect) before you set it up.
 
 ## How it works
 
@@ -60,6 +60,10 @@ If it left something that it could have done, [tell us](https://github.com/jrami
 
 ## Set it up
 
+> [!IMPORTANT]
+> It takes two actions in two jobs. The snippet that GitHub Marketplace suggests has only the first one, which opens no pull
+> request: start from the example in step 1.
+
 Your project needs a `toolchain:` pin in `package.blood` or `workspace.blood`, such as `toolchain: "0.0.25"`. Without one, see
 [below](#without-a-toolchain-pin).
 
@@ -96,7 +100,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 `BLOOD_TRANSFUSE_TOKEN`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse/publish@v0.1.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.2.0
         with:
           results: ${{ runner.temp }}/results
           token: ${{ secrets.BLOOD_TRANSFUSE_TOKEN }}
@@ -105,12 +109,12 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 **If the project is in a subfolder**, give both actions the same `project`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.1.0
+      - uses: jramirez-codes/blood-transfuse@v0.2.0
         id: engine
         with:
           project: my/project
       # and in the publish job
-      - uses: jramirez-codes/blood-transfuse/publish@v0.1.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.2.0
         with:
           project: my/project
           results: ${{ runner.temp }}/results
