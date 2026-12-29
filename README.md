@@ -37,6 +37,22 @@ It works on a copy, so your checkout is never changed. It never merges anything.
 
 An independent community project, not part of Blood. Written in Blood, much of it by AI agents.
 
+## What to expect
+
+It does the mechanical part of an upgrade and lists the rest. Expect to finish the work yourself.
+
+We tried it on eight public projects, going from Blood 0.0.21–0.0.25 to 0.0.26:
+
+- None came out ready to merge without any manual work.
+- Adding missing dependency entries is newer than most of these trials. It made `blood check` pass on both projects that have
+  finished with it so far.
+
+So the first pull request will probably be a draft. It shows the checks and tests before and after, the new failures and
+what is left to do by hand. Read all of its changes before you merge, also when everything passes: it knows only what the
+compiler and your tests say.
+
+If it left something that it could have done, [tell us](https://github.com/jramirez-codes/blood-transfuse/issues/new/choose).
+
 ## Set it up
 
 1. Copy [`examples/blood-transfuse.yml`](examples/blood-transfuse.yml) to `.github/workflows/blood-transfuse.yml` on your
@@ -165,7 +181,8 @@ edited. `--no-add-deps` turns the step off.
 
 ## Develop
 
-You need Docker. `dev/blood test` runs the tests with the pinned compiler.
+You need Docker. `dev/blood test` runs the tests with the pinned compiler. See [CONTRIBUTING.md](CONTRIBUTING.md) for the rest, and
+[SECURITY.md](SECURITY.md) to report a security problem.
 
 This repository upgrades itself with [its own workflow](.github/workflows/blood-transfuse.yml), which builds the program from
 the checkout until there is a release and this repository is public. The bot can raise the pin in `package.blood`, but not the version and the two
