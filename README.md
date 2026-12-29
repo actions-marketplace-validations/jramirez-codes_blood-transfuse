@@ -2,12 +2,18 @@
   <img src="docs/assets/hero.svg" width="100%" alt="blood-transfuse. A new Blood version ships, your project gets a tested upgrade PR, you review it and you merge it.">
 </p>
 
-**blood-transfuse** upgrades your [Blood](https://blood-lang.org) project when a new compiler version ships. It tests the
-project on the old and the new version, applies the official migrations, and shows you which failures the upgrade caused and
-which were already there.
+<p align="center">
+  <a href="https://github.com/jramirez-codes/blood-transfuse/actions/workflows/ci.yml"><img src="https://github.com/jramirez-codes/blood-transfuse/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/written_in-Blood_0.0.26-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Written in Blood 0.0.26"></a>
+  <img src="https://img.shields.io/badge/status-early_development-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Status: early development">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="MIT license"></a>
+</p>
+
+**blood-transfuse** upgrades your [Blood](https://blood-lang.org) project when a new compiler version ships. It applies
+the official migrations, tests the project before and after, and shows which failures are new.
 
 > [!WARNING]
-> **Early development.** The command-line engine comes first. The GitHub Action that opens the pull requests isn't ready yet.
+> **Not ready to use yet.** The command-line engine comes first, then the GitHub Action that opens the pull requests.
 
 ## How it works
 
