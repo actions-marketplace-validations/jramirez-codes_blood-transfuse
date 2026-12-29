@@ -38,7 +38,10 @@ priv fn is_own_report(path: str) -> bool needs { std.sys.Fs } {
         let value = std.json.Value.parse_bytes(bytes.view_of())?
         let .Some(tool) = value.get_view("tool") else { return false }
         tool.as_str() == .Some("blood-transfuse")
-    } catch { _ => false }
+    } catch {
+        std.sys.IoError { .. } => false
+        std.json.Bad { .. } => false
+    }
 }
 
 /// Removes the results of an earlier run, so that they can't be taken for this one's. Refuses

@@ -277,7 +277,7 @@ pub fn run_upgrade(options: Options) -> Report needs { Runner, std.sys.Fs, std.s
 
 /// The project's code can leave folders without write permission, which must go too.
 priv fn remove_work_dir(work: str) needs { Runner, std.sys.Fs, std.sys.Stdio } {
-    let first = try { std.sys.Fs.remove_tree(work)?; true } catch { _ => false }
+    let first = try { std.sys.Fs.remove_tree(work)?; true } catch { std.sys.IoError { .. } => false }
     if first { return }
     let _ = Runner.run(Request { argv: ["chmod", "-R", "u+rwX", "--", work.clone()], cwd: "/", timeout_s: 60 })
     try { std.sys.Fs.remove_tree(work)? } catch {
