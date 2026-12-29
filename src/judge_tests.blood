@@ -270,7 +270,7 @@ test "judge: invalid UTF-8 in the output" {
     assert !has_no_tests(broken)
     assert compare_tests(passing, broken).note == "with the new compiler, its output could not be read test by test"
     assert readable_test_output(broken).contains("�")
-    let work = manual_work(broken)
+    let work = manual_work(broken, "0.0.10")
     assert work.len() == 1
 }
 
@@ -358,16 +358,16 @@ test "judge: long details are cut on a character boundary" {
 
 test "judge: manual work from notes" {
     let ran = judge_exit(0, "{\"ok\":true,\"applied\":true,\"files\":[],\"notes\":[{\"path\":\"app.blood\",\"line\":3,\"col\":30,\"symbol\":\"std.log.parse_traceparent\",\"message\":\"now takes more\"},{}]}", "")
-    let work = manual_work(ran)
+    let work = manual_work(ran, "0.0.10")
     assert work.len() == 2
     assert work[0] == ManualWork { path: "app.blood", line: 3, column: 30, symbol: "std.log.parse_traceparent", message: "now takes more" }
     assert work[1] == ManualWork { message: "" }
-    assert manual_work(judge_exit(0, "{\"ok\":true}", "")).is_empty()
+    assert manual_work(judge_exit(0, "{\"ok\":true}", ""), "0.0.10").is_empty()
 }
 
 test "judge: manual work from the lists" {
     let ran = judge_exit(0, "{\"ok\":true,\"blocked\":[{\"path\":\"a.blood\",\"line\":1,\"col\":2,\"symbol\":\"s\",\"message\":\"m\",\"why\":\"not this\"}],\"blocked_callers\":[{\"why\":\"w\",\"reason\":\"not this\"}],\"skipped\":[{\"reason\":\"r\"}],\"skipped_busy\":[\"busy.blood\"],\"skipped_fns\":[{\"other\":1}],\"deferred\":[7]}", "")
-    let work = manual_work(ran)
+    let work = manual_work(ran, "0.0.10")
     assert work.len() == 6
     assert work[0] == ManualWork { path: "a.blood", line: 1, column: 2, symbol: "s", message: "blocked: m" }
     assert work[1].message == "blocked callers: w"
@@ -375,21 +375,21 @@ test "judge: manual work from the lists" {
     assert work[3].message == "skipped busy: busy.blood"
     assert work[4].message == "skipped fns: {\"other\":1}"
     assert work[5].message == "deferred: 7"
-    assert manual_work(judge_exit(0, "{\"ok\":true,\"skipped\":0,\"deferred\":{}}", "")).is_empty()
+    assert manual_work(judge_exit(0, "{\"ok\":true,\"skipped\":0,\"deferred\":{}}", ""), "0.0.10").is_empty()
 }
 
 test "judge: a failed rewrite" {
     let ran = judge_exit(1, "{\"ok\":false,\"error\":\"resolve_failed\",\"message\":\"[load] rejected it\",\"committed\":[]}", "")
-    let work = manual_work(ran)
+    let work = manual_work(ran, "0.0.10")
     assert work.len() == 1
     assert work[0].message == "blood rewrite failed: [load] rejected it"
 }
 
 test "judge: a rewrite without a readable result" {
     let unreadable = "blood rewrite gave no readable result, so check its changes by hand"
-    assert manual_work(judge_exit(0, " \n", "")).is_empty()
+    assert manual_work(judge_exit(0, " \n", ""), "0.0.10").is_empty()
     for ran in [judge_exit(1, "", ""), judge_exit(0, "nonsense", ""), judge_exit(0, "[1]", "")] {
-        let work = manual_work(ran)
+        let work = manual_work(ran, "0.0.10")
         assert work.len() == 1
         assert work[0].message == unreadable
     }
@@ -397,7 +397,7 @@ test "judge: a rewrite without a readable result" {
 
 test "judge: a rewrite that did not finish" {
     for outcome in [Outcome.TimedOut, .Signalled(9), .CouldNotRun("gone")] {
-        let work = manual_work(judge_ran(outcome, "{\"ok\":true}", ""))
+        let work = manual_work(judge_ran(outcome, "{\"ok\":true}", ""), "0.0.10")
         assert work.len() == 1
         assert work[0].message == "blood rewrite did not finish, so its changes may be incomplete"
     }
@@ -405,7 +405,7 @@ test "judge: a rewrite that did not finish" {
 
 test "judge: manual work stops at 500 items" {
     let many = std.text.join(["\"x\"" for _ in 0..600], ",")
-    let work = manual_work(judge_exit(1, "{\"ok\":false,\"message\":\"m\",\"notes\":[$many],\"skipped\":[$many]}", ""))
+    let work = manual_work(judge_exit(1, "{\"ok\":false,\"message\":\"m\",\"notes\":[$many],\"skipped\":[$many]}", ""), "0.0.10")
     assert work.len() == 500
     assert work[0].message == "blood rewrite failed: m"
 }
@@ -413,5 +413,5 @@ test "judge: manual work stops at 500 items" {
 test "judge: text after the JSON makes it unreadable" {
     let ran = judge_exit(0, "${judge_json_text([judge_pass("a")])}\ngarbage", "")
     assert compare_tests(judge_suite([judge_pass("a")]), ran).note == "with the new compiler, its output could not be read test by test"
-    assert manual_work(judge_exit(0, "{\"ok\":true} x", "")).len() == 1
+    assert manual_work(judge_exit(0, "{\"ok\":true} x", ""), "0.0.10").len() == 1
 }

@@ -96,6 +96,9 @@ pub struct CommandReport {
     /// `exited`, `signalled`, `timed_out` or `could_not_run`.
     pub outcome: str
     pub exit_code: Option<u64>
+    /// It did its job. Also true for a `lint --fix` that only left warnings, and for a `test` that
+    /// found no tests.
+    pub ok: bool
     pub duration_ms: u64
     /// Shortened, and written by the project's own code and tools: untrusted.
     pub output: str

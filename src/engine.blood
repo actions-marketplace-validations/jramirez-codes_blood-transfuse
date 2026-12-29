@@ -76,6 +76,8 @@ priv fn command_report(f: Finished) -> CommandReport {
         toolchain: f.toolchain.clone(),
         outcome: outcome_name(f.ran.outcome),
         exit_code: if f.ran.outcome is .Exited(code) { .Some(code) } else { .None },
+        ok: f.ran.outcome == .Exited(0) || f.command == "test" && has_no_tests(f.ran)
+            || f.command == "lint --fix" && lint_left_warnings(f.ran),
         duration_ms: f.ran.duration_ms,
         output: shorten(output_text(f), MAX_OUTPUT),
     }
@@ -88,11 +90,7 @@ pub fn status_of(commands: Vec<CommandReport>, failures: Failures, pin_held: boo
     let after: u64 = 0
     for c in commands {
         if c.phase == .Before { continue }
-        // `blood lint` exits with 1 when warnings are left, and with 2 when it failed.
-        let fine = c.exit_code == .Some(0)
-            || c.command == "lint --fix" && c.exit_code == .Some(1)
-            || c.command == "test" && c.exit_code == .Some(2) && c.output == "no tests"
-        if !fine { return .NeedsWork }
+        if !c.ok { return .NeedsWork }
         if c.phase == .After { after += 1 }
     }
     if after == 2 { .Clean } else { .NeedsWork }
@@ -192,7 +190,7 @@ priv fn upgrade_in(work: str, options: Options, project: str, out: str) -> Repor
     let rewrite = blood(lab, .Upgrade, new, report.to, "rewrite", [
         "--json", "rewrite", "--to", report.to.clone(), "--from", report.from.clone(), "--apply", "--allow-dirty",
     ])
-    let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["lint", "--fix"])
+    let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["--json", "lint", "--fix"])
     // Before the tests run again, so that no file they write ends up in the patch.
     let changes = read_changes(checkout, copy, env, out)?
     if pin.is_some() {
@@ -207,7 +205,7 @@ priv fn upgrade_in(work: str, options: Options, project: str, out: str) -> Repor
         report.comparisons.push(ComparisonReport { command: c.command.clone(), method: c.method, note: c.note.clone() })
         add_failures(mut report.failures, c.failures)
     }
-    for item in manual_work(rewrite.ran) {
+    for item in manual_work(rewrite.ran, report.to) {
         report.manual_work.push(ManualWork {
             path: shorten(item.path, MAX_OUTPUT),
             symbol: shorten(item.symbol, MAX_OUTPUT),

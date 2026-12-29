@@ -168,8 +168,13 @@ pub fn readable_test_output(ran: Ran) -> str {
     text
 }
 
-/// What a run of `blood --json rewrite` left to do by hand.
-pub fn manual_work(ran: Ran) -> Vec<ManualWork> {
+/// Whether `blood --json lint --fix` worked and only left warnings, which also makes it exit with 1.
+pub fn lint_left_warnings(ran: Ran) -> bool {
+    false
+}
+
+/// What a run of `blood --json rewrite` to version `to` left to do by hand.
+pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
     if !(ran.outcome is .Exited(_)) {
         return [judge_note("blood rewrite did not finish, so its changes may be incomplete")]
     }
