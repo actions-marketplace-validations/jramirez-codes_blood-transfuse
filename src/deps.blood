@@ -5,9 +5,12 @@ const DEPS_MANIFEST_LIMIT: u64 = 1_048_576
 const DEPS_LOCK_LIMIT: u64 = 67_108_864
 /// The most unreadable errors that are passed on one by one.
 const DEPS_UNREAD_ITEMS: u64 = 20
+const DEPS_NO_TIME: str = "the time for adding entries ran out: all of it together may take as long as one command, see --timeout"
 
 pub struct DepsStep {
     pub added: Vec<AddedDep> = []
+    /// The root of the workspace in the copy, "" when nothing was missing or it is unknown.
+    pub root: str = ""
     pub manual_work: Vec<ManualWork> = []
 }
 
@@ -46,18 +49,31 @@ priv struct DepsTool {
     lab: Lab
     program: str
     version: str
+    /// When the time of the whole step is up, on the clock of `std.sys.Clock.now`.
+    deadline_ns: u64
 }
 
-priv fn deps_blood(tool: DepsTool, name: str, words: Vec<str>) -> Ran needs { Runner, std.sys.Stdio } {
-    blood(tool.lab, .Upgrade, tool.program, tool.version, name, words).ran.clone()
+/// In seconds, rounded up, so 0 only when the time is up.
+priv fn deps_time_left(tool: DepsTool) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= tool.deadline_ns { return 0 }
+    (tool.deadline_ns - now + NS_PER_SECOND - 1) / NS_PER_SECOND
 }
 
-priv fn deps_check(tool: DepsTool) -> Ran needs { Runner, std.sys.Stdio } {
+/// Every command may take all the time that is left, so `.TimedOut` always means that the time is up.
+/// After that no command starts.
+priv fn deps_blood(tool: DepsTool, name: str, words: Vec<str>) -> Ran needs { Runner, std.sys.Clock, std.sys.Stdio } {
+    let left = deps_time_left(tool)
+    if left == 0 { return Ran { outcome: .TimedOut } }
+    blood(Lab { timeout_s: left, ..tool.lab.clone() }, .Upgrade, tool.program, tool.version, name, words).ran.clone()
+}
+
+priv fn deps_check(tool: DepsTool) -> Ran needs { Runner, std.sys.Clock, std.sys.Stdio } {
     deps_blood(tool, "check (missing dependency entries)", ["--json", "check", "--all-errors"])
 }
 
 /// The root of the workspace that the compiler uses for the project, `.None` when that is unclear.
-priv fn deps_root(tool: DepsTool) -> Option<str> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+priv fn deps_root(tool: DepsTool) -> Option<str> needs { Runner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
     let project = tool.lab.project.clone()
     if entry_kind(std.path.join(project, "workspace.blood"))? == .Some(.File) { return .Some(project) }
     let text = try {
@@ -109,7 +125,7 @@ priv fn deps_manifest_path(root: str, project: str, folder: str) -> str needs { 
 }
 
 /// The place in `state.manifests` of the package.blood of package `user`.
-priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 needs { Runner, std.sys.Fs, std.sys.Stdio } fails { ManifestUnclear, EngineError } {
+priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 needs { Runner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ManifestUnclear, EngineError } {
     for i in 0..state.manifests.len() {
         if state.manifests[i].user == user { return i }
     }
@@ -136,7 +152,7 @@ priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 ne
 }
 
 /// Whether `package` is one of Blood's own, or else a member of this workspace.
-priv fn deps_is_official(tool: DepsTool, mut state: DepsState, package: str) -> bool needs { Runner, std.sys.Stdio } fails { ManifestUnclear } {
+priv fn deps_is_official(tool: DepsTool, mut state: DepsState, package: str) -> bool needs { Runner, std.sys.Clock, std.sys.Stdio } fails { ManifestUnclear } {
     let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", package.clone()])
     match package_home(info, package) {
         .Member(_) => return false,
@@ -196,7 +212,7 @@ priv fn deps_given_up(state: DepsState, dep: MissingDep) -> bool {
 }
 
 /// The entries to add for `missing`. What can't be added becomes manual work.
-priv fn deps_plan(tool: DepsTool, mut state: DepsState, missing: Vec<MissingDep>) -> Vec<DepsEntry> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+priv fn deps_plan(tool: DepsTool, mut state: DepsState, missing: Vec<MissingDep>) -> Vec<DepsEntry> needs { Runner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
     let wanted: Vec<DepsEntry> = []
     for dep in missing {
         if deps_given_up(state, dep) { continue }
@@ -223,7 +239,11 @@ priv fn deps_plan(tool: DepsTool, mut state: DepsState, missing: Vec<MissingDep>
             let _ = deps_render(state, at, deps_joined(deps_joined(state.added, wanted), [entry.clone()]))?
             wanted.push(move entry)
         } catch {
-            ManifestUnclear { reason } => deps_give_up(mut state, dep, path, reason),
+            ManifestUnclear { reason } => {
+                // Without an answer from the compiler, the reason is only that there was none.
+                let why = if deps_time_left(tool) == 0 { DEPS_NO_TIME.clone() } else { reason.clone() }
+                deps_give_up(mut state, dep, path, why)
+            },
             EngineError { message } => fail EngineError { message: message.clone() },
         }
     }
@@ -279,9 +299,10 @@ priv fn deps_missing_of(state: DepsState, entry: DepsEntry) -> MissingDep {
 }
 
 /// Adds `wanted` and lets the compiler read the result. Whatever it refuses is undone: a refused
-/// batch is tried again in halves, so only the entries at fault are lost. Returns what is missing
-/// after that, or `.None` when nothing was added or that is unknown.
-priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEntry>) -> Option<MissingDeps> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+/// batch is tried again in halves, so only the entries at fault are lost. When the time is up, a batch
+/// that no check has confirmed is undone too, and the rest is given up. Returns what is missing after
+/// that, or `.None` when nothing was added or that is unknown.
+priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEntry>) -> Option<MissingDeps> needs { Runner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
     let lock = deps_read_lock(tool, state)?
     let missing: Option<MissingDeps> = .None
     let waiting: Vec<Vec<DepsEntry>> = [move wanted]
@@ -290,11 +311,13 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
         deps_write(state, entries)?
         let update = deps_blood(tool, "pkg update", ["--json", "pkg", "update"])
         let finished = update.outcome is .Exited(_)
+        let late = update.outcome == .TimedOut
         let refused: Option<str> = .None
         if update.outcome == .Exited(0) {
             let check = deps_check(tool)
+            late = check.outcome == .TimedOut
             refused = workspace_refusal(check)
-            if refused.is_none() {
+            if !late && refused.is_none() {
                 state.added = move entries
                 if missing_unknown(check) is .Some(why) {
                     state.manual_work.push(ManualWork {
@@ -315,8 +338,8 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
 
         deps_write(state, state.added)?
         deps_restore_lock(tool, state, lock)?
-        let why = refused ?? ""
-        if batch.len() > 1 && finished {
+        let why = if late { DEPS_NO_TIME.clone() } else { refused ?? "" }
+        if batch.len() > 1 && finished && !late {
             let half = batch.len() / 2
             waiting.push(batch.slice(half, batch.len()))
             waiting.push(batch.slice(0, half))
@@ -325,21 +348,27 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
         for entry in batch {
             deps_give_up(mut state, deps_missing_of(state, entry), state.manifests[entry.at].shown.clone(), why)
         }
-        if !finished {
+        if late || !finished {
             for rest in waiting {
                 for entry in rest {
                     deps_give_up(mut state, deps_missing_of(state, entry), state.manifests[entry.at].shown.clone(), why)
                 }
             }
-            return .None
+            return if late { missing } else { .None }
         }
     }
     missing
 }
 
-/// Adds the entries to the project's package.blood files that the new compiler says are missing.
-priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
-    let tool = DepsTool { lab: lab.clone(), program: program.clone(), version: version.clone() }
+/// Adds the entries to the project's package.blood files that the new compiler says are missing. All of
+/// it together takes no longer than one command may, so that a job limit can be worked out.
+priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs { Runner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
+    let tool = DepsTool {
+        lab: lab.clone(),
+        program: program.clone(),
+        version: version.clone(),
+        deadline_ns: std.sys.Clock.now() + lab.timeout_s * NS_PER_SECOND,
+    }
     let state = DepsState {}
     let first = deps_check(tool)
     if missing_unknown(first) is .Some(why) {
@@ -358,7 +387,8 @@ priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs
     }
     for dep in missing.deps {
         if !deps_given_up(state, dep) {
-            deps_give_up(mut state, dep, "", "Blood still reports it after the last round")
+            let why = if deps_time_left(tool) == 0 { DEPS_NO_TIME.clone() } else { "Blood still reports it after the last round" }
+            deps_give_up(mut state, dep, "", why)
         }
     }
     for i in 0..missing.unread.len() {
@@ -370,7 +400,7 @@ priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs
             message: shorten("an error about a missing dependency entry could not be read: ${missing.unread[i]}", MAX_OUTPUT),
         })
     }
-    let step = DepsStep { manual_work: state.manual_work.clone() }
+    let step = DepsStep { root: state.root ?? "", manual_work: state.manual_work.clone() }
     for entry in state.added {
         step.added.push(AddedDep {
             file: state.manifests[entry.at].shown.clone(),

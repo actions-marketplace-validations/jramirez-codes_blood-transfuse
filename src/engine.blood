@@ -158,8 +158,40 @@ pub fn make_dir(path: str) needs { std.sys.Fs } fails { EngineError } {
     try { std.sys.Fs.make_dir_all(path)? } catch { e => fail io_error("could not create", e) }
 }
 
+/// The package.blood nearest above `path`, which `blood rewrite` gives from the root of the workspace. As in
+/// `AddedDep.file`, or `.None` when that is unclear.
+priv fn covering_manifest(copy: str, root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { EngineError } {
+    let parts = path.split("/")
+    for part in parts {
+        if part == "" || part == "." || part == ".." { return .None }
+    }
+    let at = std.path.join(root, path)
+    if entry_kind(at)? != .Some(.File) { return .None }
+    // As many folders as parts: the last one is `root`.
+    for _ in parts {
+        let .Ok(folder) = try std.path.parent(at) else { return .None }
+        let manifest = std.path.join(folder, "package.blood")
+        if entry_kind(manifest)?.is_some() { return .Some(manifest[copy.len() + 1..].clone()) }
+        at = move folder
+    }
+    .None
+}
+
+/// Whether all that an item of `blood rewrite` advises is an entry that this run added to the package.blood
+/// that covers its file. Only for the exact words of Blood's migrations: anything else may ask for more.
+priv fn is_already_added(copy: str, deps: DepsStep, item: ManualWork) -> bool needs { std.sys.Fs } {
+    for dep in deps.added {
+        let name: view str = dep.package
+        let advice = "if named directly and absent, add Dep { name: \"$name\", source: .Blood } to package.blood (or run `blood pkg add $name`), then run `blood pkg lock`"
+        if item.message != advice { continue }
+        let covering: Option<str> = try { covering_manifest(copy, deps.root, item.path)? } catch { EngineError { .. } => .None }
+        if covering == .Some(dep.file.clone()) { return true }
+    }
+    false
+}
+
 /// Does the whole upgrade in `work`, an empty folder, and writes the results to `out`.
-priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) -> Report needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { UsageError, EngineError } {
+priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) -> Report needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { UsageError, EngineError } {
     refuse_dirty(checkout)?
     let base = take_base(checkout, std.path.join(work, "base"), git_env())?
     let lab = new_lab(base, std.path.join(work, "before"), checkout.prefix, options.timeout_s)?
@@ -200,6 +232,11 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
         "--json", "rewrite", "--to", report.to.clone(), "--from", report.from.clone(), "--apply", "--allow-dirty",
     ])
     let deps = if options.add_deps { add_missing_deps(lab, new, report.to)? } else { DepsStep {} }
+    // Now, because the project's tests can change its files later.
+    let to_do: Vec<ManualWork> = []
+    for item in manual_work(rewrite.ran, report.to) {
+        if !is_already_added(lab.copy, deps, item) { to_do.push(item.clone()) }
+    }
     let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["--json", "lint", "--fix"])
     // Before the tests run again, so that no file they write ends up in the patch.
     let changes = try { read_changes(base, start, lab.copy, checkout.prefix)? } catch {
@@ -231,7 +268,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
         report.comparisons.push(ComparisonReport { command: c.command.clone(), method: c.method, note: c.note.clone() })
         add_failures(mut report.failures, c.failures)
     }
-    for item in manual_work(rewrite.ran, report.to) {
+    for item in to_do {
         report.manual_work.push(ManualWork {
             path: shorten(item.path, MAX_OUTPUT),
             symbol: shorten(item.symbol, MAX_OUTPUT),

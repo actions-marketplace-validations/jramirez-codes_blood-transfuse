@@ -13,7 +13,8 @@ concurrency:
 jobs:
   upgrade:
     runs-on: ubuntu-24.04
-    # Fits all blood commands of an upgrade at 15 minutes each. Raise it with the action's `timeout`
+    # 9 blood commands at up to 15 minutes each, 15 for adding dependency entries, and 10 for the rest.
+    # With another `timeout` for the action: 10 times that, and 10 minutes
     timeout-minutes: 160
     permissions:
       contents: read
