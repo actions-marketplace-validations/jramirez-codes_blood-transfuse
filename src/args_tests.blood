@@ -135,3 +135,51 @@ test "args: after -- the flag's name is a folder" {
     assert args_adds_deps(args)
     assert args_outcome(args) == "--no-add-deps from=- to=- out=.blood-transfuse timeout=900 toolchains=-"
 }
+
+/// The `--verify` commands, each as its words joined with `,` and in brackets, or the usage error.
+priv fn args_verify(args: Vec<str>) -> str {
+    let action = try { parse_args(args)? } catch {
+        UsageError { message } => return "error: $message"
+    }
+    match move action {
+        .Run(options) => {
+            let shown = ""
+            for command in options.verify {
+                let words = std.text.join(command.words, ",")
+                shown.push("[$words]")
+            }
+            shown
+        }
+        _ => "not a run",
+    }
+}
+
+test "args: --verify takes its text whole, equals signs included" {
+    assert args_verify(["--verify=a x=b"]) == "[a,x=b]"
+    assert args_verify(["--verify=x --k=v"]) == "[x,--k=v]"
+    assert args_verify(["--verify", "x --k=v"]) == "[x,--k=v]"
+}
+
+test "args: --verify with several lines" {
+    assert args_verify(["--verify=a 1\n\nb 2\n", "proj"]) == "[a,1][b,2]"
+    assert args_verify(["--verify", "a 1\nb 2"]) == "[a,1][b,2]"
+}
+
+test "args: --verify refuses wrong usage" {
+    assert args_verify(["--verify=a", "--verify", "b"]) == "error: --verify is given twice"
+    assert args_verify(["--verify"]) == "error: --verify needs a value"
+    assert args_verify(["--verify="]) == "error: --verify needs a value"
+    assert args_verify(["--verify=a 'b"]) == "error: --verify line 1: a quote is not closed"
+}
+
+test "args: a blank --verify value and no option give no commands" {
+    assert args_verify(["--verify= \n\t\n"]) == ""
+    assert args_verify([]) == ""
+    assert args_verify(["proj"]) == ""
+}
+
+test "args: the help describes --verify" {
+    assert HELP.contains("[--no-add-deps] [--verify COMMANDS]\n")
+    assert HELP.contains("\n  --verify COMMANDS  the project's own commands, one per line,")
+    assert HELP.contains("time limit for each blood or verify command")
+}

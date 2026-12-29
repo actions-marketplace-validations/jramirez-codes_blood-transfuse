@@ -29,16 +29,18 @@ pub enum Action {
 }
 
 pub const HELP: str = """
-    usage: blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps]
+    usage: blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps] [--verify COMMANDS]
            blood-transfuse publish [PROJECT_DIR] [--results DIR]
     Upgrades a copy of a Blood project to a newer compiler and writes a patch, a report and a pull request text.
 
       --from X.Y.Z       the version to upgrade from (default: the project's `toolchain:` pin)
       --to X.Y.Z         the version to upgrade to (default: the latest stable release)
       --out DIR          where to write the results (default: .blood-transfuse)
-      --timeout SECONDS  time limit for each blood command (default: 900)
+      --timeout SECONDS  time limit for each blood or verify command (default: 900)
       --toolchains DIR   folder to keep downloaded compilers in (default: a temporary one)
       --no-add-deps      don't add missing dependency entries to package.blood
+      --verify COMMANDS  the project's own commands, one per line, to run after blood check and blood test
+                         before and after the upgrade (no shell; quotes keep spaces in a word)
       -h, --help         show this help
       --version          show the version
 
@@ -104,6 +106,8 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
                 options.out = value.clone()
             } else if name == "--timeout" {
                 options.timeout_s = args_timeout(value)?
+            } else if name == "--verify" {
+                options.verify = parse_verify(value)?
             } else {
                 options.toolchains = .Some(value.clone())
             }
@@ -169,7 +173,8 @@ priv fn args_has_flag(args: Vec<str>, flag: str) -> bool {
 }
 
 priv fn args_takes_value(name: str) -> bool {
-    name == "--from" || name == "--to" || name == "--out" || name == "--timeout" || name == "--toolchains"
+    name == "--from" || name == "--to" || name == "--out" || name == "--timeout" || name == "--toolchains" ||
+        name == "--verify"
 }
 
 priv fn args_version(name: str, value: str) -> semver.Version fails { UsageError } {
