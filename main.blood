@@ -7,7 +7,7 @@ pub fn version_line() -> str {
 priv fn status_line(status: Status, out: str) -> str {
     let what = match status {
         .UpToDate => "up to date, nothing to do",
-        .Clean => "clean: the upgraded project checks and passes its tests",
+        .Clean => "clean: no problems with the new compiler",
         .NeedsWork => "needs work: see the report",
     }
     "$what. Results are in $out\n"

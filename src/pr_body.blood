@@ -16,7 +16,11 @@ priv fn report_body(report: Report, blocks: bool) -> str {
     let parts: Vec<str> = []
     parts.push("Upgrades Blood from ${report.from} to ${report.to}.")
     if report.status == .Clean {
-        parts.push("The project checks and its tests pass with the new compiler.")
+        parts.push(if report_cell(report, .After, "test") == "no tests" {
+            "The project checks with the new compiler. It has no tests."
+        } else {
+            "The project checks and its tests pass with the new compiler."
+        })
     } else {
         parts.push("**This needs work before merging.**")
     }

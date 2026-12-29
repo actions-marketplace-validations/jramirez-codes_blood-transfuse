@@ -149,6 +149,13 @@ test "report: a clean upgrade has no lists" {
     assert pr_body(report) == expected
 }
 
+test "report: a project without tests doesn't claim that tests pass" {
+    let report = report_sample(.Clean)
+    report.commands.push(report_command(.After, "test", "exited", .Some(2), "no tests"))
+    let body = pr_body(report)
+    assert body.contains("It has no tests.") && !body.contains("tests pass")
+}
+
 test "report: needs work shows every section in order" {
     let body = pr_body(report_full("oops"))
     let at: u64 = 0
