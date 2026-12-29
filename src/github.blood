@@ -252,11 +252,19 @@ pub fn create_pull(github: Github, branch: str, base: str, text: PullText) -> Ne
     let path = gh_input(github, std.json.encode(request))?
     let words: Vec<str> = ["api", "--method", "POST", "repos/${github.repo}/pulls", "--input", path.clone(), "--jq", ".number"]
     let ran = gh_run(github, words)
-    // Private repositories on the free plan have no drafts. The body says that it needs work.
+    // Some repositories have no drafts. The body says that it needs work.
     if text.draft && ran.outcome != .Exited(0) && gh_problem(github, ran).contains("Draft pull requests are not supported") {
         request.draft = false
         let _ = gh_input(github, std.json.encode(request))?
         ran = gh_run(github, words)
+    }
+    if ran.outcome != .Exited(0) {
+        let why = gh_problem(github, ran)
+        if why.contains("not permitted to create or approve pull requests") {
+            fail EngineError {
+                message: "could not $what: turn on \"Allow GitHub Actions to create and approve pull requests\" in the repository's Settings > Actions > General, then run this again. GitHub said: $why",
+            }
+        }
     }
     let line = gh_line(gh_output(github, what, ran)?)
     for i in 0..line.len() {
