@@ -97,7 +97,7 @@ pub fn compare_whole(command: str, before: Ran, after: Ran, note: str) -> Compar
         failures.not_judged.push(judge_failure(command, .None, detail))
         return Comparison { command: command.clone(), method: .WholeCommand, note: said, failures }
     }
-    if command == "off" && after.outcome == .Exited(0) &&judge_unproven(before, after) is .Some(why) {
+    if command == "test" && after.outcome == .Exited(0) && judge_unproven(before, after) is .Some(why) {
         failures.not_judged.push(judge_failure(command, .None, why))
         return Comparison { command: command.clone(), method: .WholeCommand, note: said, failures }
     }
