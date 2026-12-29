@@ -40,7 +40,8 @@ Action only downloads its prebuilt binary and runs it.
 4. With the new compiler, in this order: `blood pkg update`, `blood pkg fetch`,
    `blood rewrite --to NEW --from OLD --apply --allow-dirty`, `blood lint --fix`.
    Between the rewrite and `lint --fix`: check, add missing dependency entries, `blood pkg update`, again
-   until nothing is missing, nothing could be added, or 5 rounds. Its runs are not in `commands`.
+   until nothing is missing, nothing could be added, 5 rounds, or the time of one command (`--timeout`)
+   is used up by the whole step. Its runs are not in `commands`.
 5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed. What failed
    before and now stops at loading packages is "not judged".
    A timeout or a tool that could not run is "not judged", never a pass.
