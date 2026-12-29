@@ -285,7 +285,7 @@ test "deps: an update that times out is undone and ends the step" {
         b.options.timeout_s = 2
         let report = run_upgrade(b.options)?
         assert report.added_deps.len() == 0 && report.manual_work.len() == 2
-        assert report.manual_work[0].message.contains("timed out")
+        assert report.manual_work[0].message.contains(DEPS_NO_TIME) && report.manual_work[1].message.contains(DEPS_NO_TIME)
         assert calls(b, "0.0.10").split("--json pkg update").len() == 2
         assert !result(b, "changes.patch")?.contains("exec")
     }
@@ -365,16 +365,146 @@ test "deps: a check that says nothing readable is reported, not taken for nothin
     }
 }
 
-test "deps: a later check that times out is reported, and what was added stays" {
+test "deps: a later check that says nothing readable is reported, and what was added stays" {
     provide { EngineTest } {
         let t = std.r#test.TempDir.with_prefix("deps")?
         defer std.r#test.TempDir.close_quiet(move t)
         let b = deps_bench(t.path(), "", "a a exec deps\n")?
-        b.options.timeout_s = 2
-        on(b, "0.0.10", "check", "[ \"$$1\" = --json ] && grep -q exec a/package.blood && sleep 30\n".concat(DEPS_CHECK))?
+        on(b, "0.0.10", "check", "[ \"$$1\" = --json ] && grep -q exec a/package.blood && echo broken && exit 1\n".concat(DEPS_CHECK))?
         let report = run_upgrade(b.options)?
         assert report.status == .NeedsWork && deps_shown(report) == "a/package.blood:exec:DepList.Deps"
         assert report.manual_work.len() == 1
-        assert report.manual_work[0].message == "after dependency entries were added, it is unknown whether more are missing: blood check timed out"
+        assert report.manual_work[0].message == "after dependency entries were added, it is unknown whether more are missing: blood check gave no readable result and exit code 1"
+    }
+}
+
+/// Lets the commands of this step take these seconds on a clock that a test controls, and every other `blood`
+/// command as long as it may. A command that is stopped has already done its work, the worst case for undoing it.
+layer Runner.Slow(check_s: u64, update_s: u64): Runner needs { Runner, std.sys.Clock.TestControl } {
+    fn run(request: Request) -> Ran {
+        let ran = Runner.run(request)
+        if !request.argv[0].ends_with("/blood") { return ran }
+        let words = std.text.join(request.argv, " ")
+        let takes = request.timeout_s
+        if words.ends_with(" --json check --all-errors") { takes = check_s }
+        if words.ends_with(" --json pkg update") { takes = update_s }
+        if words.contains(" --json pkg info ") || words.ends_with(" --json pkg search") { takes = 1 }
+        let late = takes > request.timeout_s
+        std.sys.Clock.TestControl.advance(std.time.seconds((if late { request.timeout_s } else { takes }).to_i64()))
+        if late { Ran { outcome: .TimedOut } } else { ran }
+    }
+}
+
+/// Upgrades with 900 seconds for each command, of which every one but those of this step takes all. Also
+/// returns how many seconds this step took.
+priv fn deps_slow(b: Bench, check_s: u64, update_s: u64) -> (Report, u64) needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Process } fails { UsageError, EngineError } {
+    let options = b.options.clone()
+    options.timeout_s = 900
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, Runner.Slow(check_s, update_s) } {
+        let start = std.sys.Clock.now()
+        let report = run_upgrade(options)?
+        (move report, (std.sys.Clock.now() - start) / NS_PER_SECOND - 9 * 900)
+    }
+}
+
+test "deps: slow commands that finish keep what fits in the time of one command" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_member_bench(t.path(), "a a exec deps\na a toml deps exec\na a late deps toml\n")?
+        // A check and three rounds would take 960 seconds, and the last check is stopped.
+        let (report, took) = deps_slow(b, 210, 40)?
+        assert took == 900 && report.status == .NeedsWork && report.commands.len() == 9
+        assert deps_shown(report) == "tools/a/package.blood:exec:DepList.Deps tools/a/package.blood:toml:DepList.Deps"
+        assert report.manual_work[0].message.contains("uses late,") && report.manual_work[0].message.contains(DEPS_NO_TIME)
+        assert !result(b, "changes.patch")?.contains("\"late\"")
+        let lock = std.sys.Fs.read_text("${b.dir}/toolchains/0.0.10/lock")?
+        assert lock.contains("\"toml\"") && !lock.contains("\"late\"")
+        assert result(b, "report.json")?.contains("ran out") && result(b, "pr_body.md")?.contains("ran out")
+    }
+}
+
+test "deps: an update that is stopped is undone, and so is a first batch without a check" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for (check_s, update_s, checks) in [(600u64, 400u64, 1u64), (450u64, 440u64, 2u64)] {
+            let b = deps_member_bench("${t.path()}/$check_s", "a a exec deps\na a toml deps\n")?
+            let (report, took) = deps_slow(b, check_s, update_s)?
+            assert took == 900 && report.added_deps.len() == 0 && deps_checks(b) == checks
+            for (i, name) in [(0u64, "exec"), (1u64, "toml")] {
+                let said: view str = report.manual_work[i].message
+                assert said.contains("uses $name,") && said.contains(DEPS_NO_TIME)
+            }
+            assert !result(b, "changes.patch")?.contains("exec")
+            assert !std.sys.Fs.read_text("${b.dir}/toolchains/0.0.10/lock")?.contains("\"exec\"")
+        }
+    }
+}
+
+test "deps: when the time is up between halves, only the rest is given up" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // The batch is refused, then exec is accepted, which shows that late is missing too.
+        let b = deps_bench(t.path(), "", "a a exec deps\na a bls deps\na a late deps exec\n")?
+        let (report, took) = deps_slow(b, 200, 245)?
+        assert took == 900 && deps_shown(report) == "a/package.blood:exec:DepList.Deps"
+        assert report.manual_work.len() == 2
+        assert report.manual_work[0].message.contains("uses bls,") && report.manual_work[0].message.contains(DEPS_NO_TIME)
+        assert report.manual_work[1].message.contains("uses late,") && report.manual_work[1].message.contains(DEPS_NO_TIME)
+        assert !result(b, "changes.patch")?.contains("bls")
+    }
+}
+
+/// What `blood rewrite` says when the only thing to do is to add an entry.
+priv fn deps_advice(package: str) -> str {
+    "if named directly and absent, add Dep { name: \"$package\", source: .Blood } to package.blood (or run `blood pkg add $package`), then run `blood pkg lock`"
+}
+
+test "deps: advice of the rewrite to add an entry that was added is dropped, all other advice stays" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // The project is a member, and the paths are from the root of its workspace.
+        let b = deps_member_bench(t.path(), "a a toml deps\n")?
+        put(std.path.join(b.repo, "tools/a/x/y.blood"), "namespace a\n", 420)?
+        put(std.path.join(b.repo, "tools/a/own/package.blood"), "Package {\n    name: \"own\"\n}\n", 420)?
+        put(std.path.join(b.repo, "tools/a/own/z.blood"), "namespace own\n", 420)?
+        put(std.path.join(b.repo, "tools/b/x/y.blood"), "namespace b\n", 420)?
+        commit_all(b)
+        let toml = deps_advice("toml")
+        let more = "replaced by toml.Value: use .default(); $toml"
+        let notes = ""
+        for (path, message) in [
+            ("a/x/y.blood", toml.clone()),
+            // Other advice too, another package, and words that are not known.
+            ("a/x/y.blood", more.clone()),
+            ("a/x/y.blood", "$toml; fields are private"),
+            ("a/x/y.blood", deps_advice("exec")),
+            ("a/x/y.blood", toml.replace("source: .Blood", "source: .Blood, allow_ffi: true")),
+            // Under another package.blood, or unclear which one.
+            ("b/x/y.blood", toml.clone()),
+            ("a/own/z.blood", toml.clone()),
+            ("a/gone.blood", toml.clone()),
+            ("a/../a/x/y.blood", toml.clone()),
+            ("x/y.blood", toml.clone()),
+            ("", toml.clone()),
+        ] {
+            if notes != "" { notes.push(",") }
+            notes.push("{\"path\":\"$path\",\"message\":\"${message.replace("\"", "\\\"")}\"}")
+        }
+        put("${b.dir}/toolchains/0.0.10/notes", "{\"ok\":true,\"notes\":[$notes]}\n", 420)?
+        on(b, "0.0.10", "rewrite", "while read -r line; do printf '%s\\n' \"$$line\"; done < \"$$here/notes\"")?
+        let report = run_upgrade(b.options)?
+        assert deps_shown(report) == "tools/a/package.blood:toml:DepList.Deps"
+        let from_rewrite: Vec<ManualWork> = []
+        for item in report.manual_work { if item.path != "tools/package.lock" { from_rewrite.push(item.clone()) } }
+        assert from_rewrite.len() == 10 && from_rewrite[0].message == more
+        for item in from_rewrite { assert item.path != "a/x/y.blood" || item.message != toml }
+
+        // Without the step nothing is dropped.
+        b.options.add_deps = false
+        assert run_upgrade(b.options)?.manual_work.len() >= 11
     }
 }
