@@ -121,6 +121,12 @@ priv fn report_body(report: Report, blocks: bool) -> str {
         }
         parts.push(move text)
     }
+    if report.lint_unapplied > 0 {
+        let (fixes, them) = if report.lint_unapplied == 1 { ("fix", "it") } else { ("fixes", "them") }
+        parts.push(
+            "blood lint --fix left ${report.lint_unapplied} automatic $fixes unapplied. This does not count as a failure, and running it again or fixing $them by hand is optional.",
+        )
+    }
     parts.push("Everything else is in report.json. Written by blood-transfuse; please review it like any other change.")
     std.text.join(parts, "\n\n")
 }
