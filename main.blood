@@ -23,6 +23,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { Runner, std.sys.Fs, std.sys.Env, st
                 let report = run_upgrade(options)?
                 std.sys.Stdio.write_out(status_line(report.status, options.out))?
             }
+            .Publish(options) => {
+                let said = run_publish(options)?
+                std.sys.Stdio.write_out("$said\n")?
+            }
         }
         0
     } catch {

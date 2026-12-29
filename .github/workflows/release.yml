@@ -1,0 +1,66 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions: {}
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: dev/blood check
+      - run: dev/blood lint
+      - run: dev/blood test
+      - run: dev/blood build --release -o blood-transfuse
+      # The action finds the release by the version in package.blood, so the tag and the binary must agree with it
+      - name: Check the version and name the binary
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *version: "\([^"]*\)"$/\1/p' package.blood)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then echo "::error::tag $GITHUB_REF_NAME is not v$version of package.blood"; exit 1; fi
+          uses=$(grep -hoE 'jramirez-codes/blood-transfuse(/publish)?@[^ ]+|@v[0-9][^ ]*' examples/blood-transfuse.yml README.md)
+          if awk -F@ -v tag="$GITHUB_REF_NAME" '$2 != tag { bad = 1 } END { exit !bad }' <<< "$uses"; then echo "::error::examples/blood-transfuse.yml or README.md names another version than $GITHUB_REF_NAME"; exit 1; fi
+          said=$(./blood-transfuse --version)
+          if [ "$said" != "blood-transfuse $version" ]; then echo "::error::the binary says $said, not version $version"; exit 1; fi
+          mv blood-transfuse "blood-transfuse-$version-linux-$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.arch }}
+          path: blood-transfuse-*-linux-${{ matrix.arch }}
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd release
+          x86_64="blood-transfuse-${GITHUB_REF_NAME#v}-linux-x86_64"
+          arm64="blood-transfuse-${GITHUB_REF_NAME#v}-linux-arm64"
+          sha256sum "$x86_64" "$arm64" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$x86_64" "$arm64" SHA256SUMS.txt

@@ -1,0 +1,251 @@
+namespace transfuse
+
+/// The bot's own branch, the only one it ever pushes.
+pub const BOT_BRANCH: str = "blood-transfuse/upgrade"
+const BOT_NAME: str = "github-actions[bot]"
+const BOT_EMAIL: str = "41898282+github-actions[bot]@users.noreply.github.com"
+const GITHUB: str = "https://github.com/"
+
+/// What the job knows from GitHub, not from the results.
+struct Job {
+    repo: str
+    token: str
+    /// The full name of the branch the workflow runs on.
+    ref: str
+}
+
+priv fn read_job() -> Job needs { std.sys.Env } fails { UsageError } {
+    // The token belongs to that server, and everything here goes to github.com.
+    let server = std.sys.Env.var("GITHUB_SERVER_URL") ?? ""
+    if server != "" && server != "https://github.com" {
+        fail UsageError { message: "publish only works on github.com, not on $server" }
+    }
+    let values: Vec<str> = []
+    for name in ["GITHUB_REPOSITORY", "GH_TOKEN", "GITHUB_REF"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if value == "" { fail UsageError { message: "publish needs the environment variable $name" } }
+        values.push(move value)
+    }
+    if !is_repo_name(values[0]) { fail UsageError { message: "GITHUB_REPOSITORY must be like owner/name" } }
+    Job { repo: values[0].clone(), token: values[1].clone(), ref: values[2].clone() }
+}
+
+/// Whether `text` is `owner/name` and safe to put in an address.
+pub fn is_repo_name(text: str) -> bool {
+    let parts = text.split("/")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part == "" || part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != '-' && c != '_' && c != '.' { return false }
+        }
+    }
+    true
+}
+
+/// Git in the checkout: no settings or helpers from outside it, no hooks, and names taken literally.
+priv fn publish_env() -> Vec<str> needs { std.sys.Env } {
+    let env = git_env()
+    for more in [
+        "GIT_LITERAL_PATHSPECS=1", "GIT_AUTHOR_NAME=$BOT_NAME", "GIT_AUTHOR_EMAIL=$BOT_EMAIL", "GIT_COMMITTER_NAME=$BOT_NAME",
+        "GIT_COMMITTER_EMAIL=$BOT_EMAIL",
+    ] { env.push("$more") }
+    env
+}
+
+/// The one line that Git printed.
+priv fn git_word(cwd: str, env: Option<Vec<str>>, words: Vec<str>) -> str needs { Runner } fails { EngineError } {
+    std.text.from_utf8_lossy(git(cwd, env, words)?).trim().clone()
+}
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { EngineError } {
+    try { std.sys.Fs.write(path, bytes.to_vec())? } catch { e => fail io_error("could not write", e) }
+}
+
+/// Lets Git itself read the patch, in an index of its own, and checks every file it would change.
+/// The checkout stays as it is. Returns the names of those files.
+priv fn inspect_patch(checkout: Checkout, env: Vec<str>, work: str, patch: str) -> Vec<str> needs { Runner } fails { EngineError } {
+    let own = env.clone()
+    own.push("GIT_INDEX_FILE=${std.path.join(work, "index")}")
+    let own: Option<Vec<str>> = .Some(move own)
+    let root = checkout.root.clone()
+    // The engine's patch starts from the files as Git would store them now, see `read_start`.
+    let _ = git(root, own, ["read-tree", "HEAD"])?
+    let _ = git(root, own, ["add", "--all"])?
+    let start = git_word(root, own, ["write-tree"])?
+    check_entries(git(root, own, ["apply", "--numstat", "-z", "--", patch.clone()])?)?
+    let _ = git(root, own, ["apply", "--cached", "--whitespace=nowarn", "--", patch.clone()])?
+    check_changes(changed_files(root, own, start)?, checkout.prefix)?
+}
+
+/// What differs between `tree` and the index.
+priv fn changed_files(root: str, env: Option<Vec<str>>, tree: str) -> str needs { Runner } fails { EngineError } {
+    let raw = git(root, env, ["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", tree.clone()])?
+    try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => fail EngineError { message: "the patch is refused: it changes a file whose name is not UTF-8" }
+    }
+}
+
+/// Applies the checked patch to the checkout and returns the tree to commit.
+priv fn apply_checked(checkout: Checkout, env: Vec<str>, work: str, patch: str, names: Vec<str>) -> str needs { Runner, std.sys.Fs } fails { EngineError } {
+    let root = checkout.root.clone()
+    let own: Option<Vec<str>> = .Some(env.clone())
+    // Not `--index`: that fails for files whose line ends Git normalises.
+    let _ = git(root, own, ["apply", "--whitespace=nowarn", "--", patch.clone()])?
+    let list = std.path.join(work, "names")
+    let text = std.text.join(names, "\0")
+    write_file(list, text)?
+    let _ = git(root, own, ["add", "--all", "--pathspec-from-file=$list", "--pathspec-file-nul"])?
+    // This is what gets committed, so it's what counts. Git sorts both lists the same way.
+    let at: u64 = 0
+    for name in check_changes(changed_files(root, own, "HEAD")?, checkout.prefix)? {
+        while at < names.len() && names[at] != name { at += 1 }
+        if at == names.len() {
+            fail EngineError { message: "the patch is refused: ${shorten(name, 300)} changed too when it was applied" }
+        }
+    }
+    git_word(root, own, ["write-tree"])?
+}
+
+/// Pushes `commit` to the bot's branch, if that is still at `old` ("" for no branch).
+priv fn push_bot_branch(checkout: Checkout, env: Vec<str>, job: Job, commit: str, old: str) needs { Runner } fails { EngineError } {
+    let own = env.clone()
+    let login = std.enc.base64_str("x-access-token:${job.token}", .Standard)
+    own.push("BLOOD_TRANSFUSE_LOGIN=AUTHORIZATION: basic $login")
+    let ran = run_git(checkout.root, .Some(move own), [
+        "--config-env=http.$GITHUB.extraheader=BLOOD_TRANSFUSE_LOGIN",
+        "push", "--quiet", "--no-verify", "--recurse-submodules=no", "--force-with-lease=refs/heads/$BOT_BRANCH:$old",
+        "$GITHUB${job.repo}.git", "$commit:refs/heads/$BOT_BRANCH",
+    ])
+    if ran.outcome != .Exited(0) {
+        fail EngineError { message: "could not push the branch $BOT_BRANCH: ${git_problem(ran)}" }
+    }
+}
+
+/// Publishes the results of a run as one pull request. Returns what it did, for people. All it says
+/// goes to the log of a job that can write, so it's one line without commands for the runner.
+pub fn run_publish(options: PublishOptions) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UsageError, EngineError } {
+    try { one_line(publish_results(options)?) } catch {
+        UsageError { message } => fail UsageError { message: one_line(message) }
+        EngineError { message } => fail EngineError { message: one_line(message) }
+    }
+}
+
+priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UsageError, EngineError } {
+    let results = read_results(absolute(options.results)?)?
+    let report: view Report = results.report
+    if report.status == .UpToDate { return "Already on Blood ${report.from}, so there is nothing to publish." }
+    if results.patch.is_empty() {
+        return "The patch is empty, so there is no pull request to open. See report.json in the results of the engine's job."
+    }
+    let job = read_job()?
+    check_patch_size(results.patch)?
+    let given = find_checkout(absolute(options.project)?)?
+    let project = if given.prefix == "" { "." } else { given.prefix.clone() }
+    if report.project != project {
+        fail EngineError { message: "the results are for another project folder than $project" }
+    }
+    let env = publish_env()
+    let work = make_work_dir()?
+    defer remove_work_dir(work)
+    // A checkout of its own: only what is committed counts, and the given one stays as it is.
+    let commit = take_base(given, std.path.join(work, "base"), env.clone())?
+    let root = std.path.join(work, "copy")
+    copy_base(commit, root)?
+    let head = commit.commit.clone()
+    let checkout = Checkout { root: root.clone(), prefix: given.prefix.clone() }
+    let own: Option<Vec<str>> = .Some(env.clone())
+    let patch = std.path.join(work, "changes.patch")
+    write_file(patch, results.patch)?
+    let names = inspect_patch(checkout, env, work, patch)?
+
+    let home = std.path.join(work, "gh")
+    make_dir(home)?
+    let github = Github { repo: job.repo.clone(), token: job.token.clone(), home: move home }
+    let base = read_default_branch(github)?
+    if base == BOT_BRANCH { fail EngineError { message: "the default branch is the bot's own branch $BOT_BRANCH, so nothing is pushed" } }
+    if job.ref != "refs/heads/$base" {
+        fail UsageError { message: "publish only works in a run on the default branch $base, not on ${job.ref}" }
+    }
+    let upgrade = Upgrade { from: report.from.clone(), to: report.to.clone() }
+    let title = upgrade_title(upgrade)
+    let needs_work = report.status != .Clean
+    let pulls = read_pulls(github, BOT_BRANCH, base)?
+    let branch = read_bot_branch(github, BOT_BRANCH, head)?
+    // Else a merged upgrade would be opened again, and an old run could undo a newer one. This comes
+    // after the pull requests, so that one that is merged meanwhile shows here.
+    if read_default_tip(github)? != head {
+        return "The branch $base has moved on since this run started, so its results are out of date and nothing is published. Start a new run, or wait for the next one."
+    }
+    let old = if branch is .Some(b) { b.sha.clone() } else { "" }
+    let tip: Option<str> = if old == "" { .None } else { .Some(old.clone()) }
+    if newer_pull(pulls, tip, upgrade.to) is .Some(number) {
+        return "Pull request #$number is for a newer version than Blood ${upgrade.to}, so nothing is published. To go to ${upgrade.to} anyway, delete the branch $BOT_BRANCH and start a new run."
+    }
+    let plan = plan_pull(pulls, tip, upgrade)
+    if plan is .Declined(number) {
+        return "Pull request #$number for this upgrade was closed, so it is not opened again. Reopen it, or delete the branch $BOT_BRANCH to get a new one."
+    }
+    let last: Option<BranchCommit> = .None
+    if branch is .Some(b) {
+        if !is_merged(pulls, b.sha) && changed_by_person(b.commits, BOT_EMAIL) {
+            return "The branch $BOT_BRANCH has commits from someone else, so it is left alone. Merge its pull request, or delete the branch to get a new one."
+        }
+        last = b.commits.get_cloned(0)
+    }
+
+    let tree = apply_checked(checkout, env, work, patch, names)?
+    let same = if last is .Some(c) { c.tree == tree && c.parents == [head.clone()] } else { false }
+    if plan is .Update(pull) {
+        if find_marker(pull.body) is .Some(marker) {
+            // The same change can be for another version, when the project has no pin.
+            if marker.from != upgrade.from || marker.to != upgrade.to { same = false }
+        }
+    }
+    let new = if same {
+        old.clone()
+    } else {
+        git_word(root, own, ["commit-tree", "--no-gpg-sign", "-p", head.clone(), "-m", title.clone(), tree.clone()])?
+    }
+    let status = if needs_work { "needs_work" } else { "clean" }
+    let body = pr_body(report)
+    let done = marked(body, upgrade, status, new)
+    // As long as this names no commit, the next run finishes what fails here.
+    let unfinished = marked(body, upgrade, status, "unfinished")
+    if plan is .Update(pull) {
+        let known = find_marker(pull.body)
+        // Without news it stays as people left it. No marker means that someone rewrote the text.
+        let stale = if known is .Some(marker) { marker.commit != new || marker.status != status } else { false }
+        let news = !same || stale
+        if !news { return "Pull request #${pull.number} is up to date already." }
+        let to_draft = needs_work && !pull.draft
+        // An old marker could fit the next result again, and none counts as no news.
+        if to_draft || (!same && known.is_none()) { write_pull(github, pull.number, title, unfinished)? }
+        // Before the push, so that nobody merges the new commit as a ready one.
+        let drafted: Drafted = if to_draft { make_draft(github, pull.number)? } else { .Done }
+        if !same { push_bot_branch(checkout, env, job, new, old)? }
+        if !needs_work && pull.draft {
+            write_pull(github, pull.number, title, unfinished)?
+            mark_ready(github, pull.number)?
+        }
+        if drafted is .Refused(why) {
+            return "Updated pull request #${pull.number}. It needs work, but it is not a draft, and the next run tries that again: $why"
+        }
+        write_pull(github, pull.number, title, done)?
+        return "Updated pull request #${pull.number}. ${state_line(needs_work, drafted == .Done)}"
+    }
+    if !same { push_bot_branch(checkout, env, job, new, old)? }
+    let made = create_pull(github, BOT_BRANCH, base, PullText { title, body: done, draft: needs_work })?
+    "Opened pull request #${made.number}. ${state_line(needs_work, made.draft)}"
+}
+
+priv fn marked(body: str, upgrade: Upgrade, status: str, commit: str) -> str {
+    let marker = Marker { from: upgrade.from.clone(), to: upgrade.to.clone(), status: status.clone(), commit: commit.clone() }
+    "$body\n\n${marker_line(marker)}"
+}
+
+priv fn state_line(needs_work: bool, draft: bool) -> str {
+    if !needs_work { return "It is ready for review." }
+    if draft { "It needs work, so it is a draft." } else { "It needs work. This repository has no drafts, so only its text says so." }
+}

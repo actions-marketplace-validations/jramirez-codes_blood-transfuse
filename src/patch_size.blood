@@ -1,0 +1,297 @@
+namespace transfuse
+
+const MAX_PATCH_FILES: u64 = 10_000
+const MAX_UNPACKED: u64 = 268_435_456
+const BASE85: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+
+/// What Git would have to handle for a patch, before it does.
+@derive(Copy, Eq, Show)
+pub struct PatchSize {
+    pub files: u64
+    /// Bytes that the binary parts say they unpack to.
+    pub unpacked: u64
+}
+
+/// Refuses a patch that is small as a file but not for Git, which unpacks binary parts in memory.
+pub fn check_patch_size(patch: [u8]) fails { EngineError } {
+    let size = measure_patch(patch)?
+    if size.files > MAX_PATCH_FILES { fail results_refused("it changes more than $MAX_PATCH_FILES files") }
+    if size.unpacked > MAX_UNPACKED { fail results_refused("its binary files unpack to more than $MAX_UNPACKED bytes") }
+}
+
+/// Refuses a second entry for a file: Git would hold all of the file again for each. `raw` is what
+/// `git apply --numstat -z` prints, which only reads the patch.
+pub fn check_entries(raw: [u8]) fails { EngineError } {
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail results_refused("it changes a file whose name is not UTF-8")
+    }
+    let names: Vec<str> = []
+    for entry in text.split("\0") {
+        if entry == "" { continue }
+        // Two counts and the name. A name with a tab is refused anyway.
+        let parts = entry.split("\t")
+        if parts.len() != 3 { fail results_refused("${results_show(entry, 300)} is not a safe file name") }
+        names.push(parts[2].clone())
+    }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i] == names[i - 1] { fail results_refused("${results_show(names[i], 300)} is in it more than once") }
+    }
+}
+
+/// Reads all of `patch` and counts what it declares. Accepts only what the engine's `git diff --binary
+/// --full-index --no-renames` writes. Git itself takes much more, such as an entry that reads one file and
+/// writes another, and holds the whole file for each.
+pub fn measure_patch(patch: [u8]) -> PatchSize fails { EngineError } {
+    let size = PatchSize { files: 0, unpacked: 0 }
+    let at: u64 = 0
+    while at < patch.len {
+        let first = line_at(patch, at)
+        if !has_start(first, "diff --git ") { fail foreign_line(patch, at) }
+        let names = first["diff --git ".len()..]
+        if !same_names(names) { fail foreign_line(patch, at) }
+        let middle = names.len / 2
+        size.files += 1
+        at += first.len + 1
+        while is_header(line_at(patch, at)) { at += line_at(patch, at).len + 1 }
+
+        let line = line_at(patch, at)
+        if has_start(line, "--- ") {
+            if !names_file(line["--- ".len()..], names[0..middle]) { fail foreign_line(patch, at) }
+            at += line.len + 1
+            let line = line_at(patch, at)
+            if !has_start(line, "+++ ") { fail foreign_line(patch, at) }
+            if !names_file(line["+++ ".len()..], names[middle + 1..]) { fail foreign_line(patch, at) }
+            at = hunk_end(patch, at + line.len + 1)?
+            while has_start(line_at(patch, at), "@@ ") { at = hunk_end(patch, at)? }
+        } else if is_text(line, "GIT binary patch") {
+            at += line.len + 1
+            // The change, and the way back.
+            for _ in 0..2 {
+                let part = line_at(patch, at)
+                let from = at
+                at += part.len + 1
+                if has_start(part, "literal ") {
+                    size.unpacked = add_size(size.unpacked, declared_size(part["literal ".len()..])?)
+                } else if has_start(part, "delta ") {
+                    size.unpacked = add_size(size.unpacked, declared_size(part["delta ".len()..])?)
+                    size.unpacked = add_size(size.unpacked, delta_result(patch, at)?)
+                } else {
+                    fail foreign_line(patch, from)
+                }
+                // The data ends with an empty line.
+                while line_at(patch, at).len > 0 { at += line_at(patch, at).len + 1 }
+                if at >= patch.len { fail broken_binary() }
+                at += 1
+            }
+        }
+    }
+    size
+}
+
+priv fn foreign_line(patch: [u8], at: u64) -> EngineError {
+    let number: u64 = 1
+    for i in 0..std.num.min(at, patch.len) {
+        if patch[i] == '\n' { number += 1 }
+    }
+    results_refused("line $number is not in the form that the engine writes")
+}
+
+/// The line that starts at `from`, without its end. Empty after the last one.
+priv fn line_at(bytes: [u8], from: u64) -> [u8] {
+    if from >= bytes.len { return bytes[0..0] }
+    bytes[from..line_end(bytes, from)]
+}
+
+priv fn is_text(line: [u8], text: str) -> bool {
+    line.len == text.len() && has_start(line, text)
+}
+
+priv fn is_header(line: [u8]) -> bool {
+    for start in ["index ", "old mode ", "new mode ", "new file mode ", "deleted file mode "] {
+        if has_start(line, start) { return true }
+    }
+    false
+}
+
+/// Whether `names` is `a/NAME b/NAME` with one name, both quoted or both not.
+priv fn same_names(names: [u8]) -> bool {
+    let middle = names.len / 2
+    if names.len % 2 == 0 || names[middle] != ' ' { return false }
+    let old = names[0..middle]
+    let new = names[middle + 1..]
+    let quoted = has_start(old, "\"a/") && has_start(new, "\"b/")
+    if !quoted && !(has_start(old, "a/") && has_start(new, "b/")) { return false }
+    let start: u64 = if quoted { 3 } else { 2 }
+    let end = if quoted { old.len - 1 } else { old.len }
+    if end <= start || (quoted && (old[end] != '"' || new[end] != '"')) { return false }
+    let escaped = false
+    for i in start..end {
+        let c = old[i]
+        if c != new[i] || c < 32 { return false }
+        // Git quotes names with these.
+        if !quoted && (c == '"' || c == '\\') { return false }
+        if c == '"' && !escaped { return false }
+        escaped = c == '\\' && !escaped
+    }
+    !escaped
+}
+
+/// Whether the rest of a `---` or `+++` line is `name`, or says that there is no such file.
+priv fn names_file(rest: [u8], name: [u8]) -> bool {
+    if is_text(rest, "/dev/null") { return true }
+    // Git ends a name with a space in it with a tab.
+    let len = if rest.len > 0 && rest[rest.len - 1] == '\t' { rest.len - 1 } else { rest.len }
+    if len != name.len { return false }
+    for i in 0..len {
+        if rest[i] != name[i] { return false }
+    }
+    true
+}
+
+/// Where the hunk that starts at `from` ends. The counts in its first line say that: its own lines can
+/// look like anything.
+priv fn hunk_end(patch: [u8], from: u64) -> u64 fails { EngineError } {
+    let line = line_at(patch, from)
+    if !has_start(line, "@@ -") { fail foreign_line(patch, from) }
+    let (old, i) = hunk_count(line, 4)
+    if i == 0 || !has_start(line[i..], " +") { fail foreign_line(patch, from) }
+    let (new, j) = hunk_count(line, i + 2)
+    if j == 0 || !has_start(line[j..], " @@") || old + new == 0 { fail foreign_line(patch, from) }
+    let at = from + line.len + 1
+    while old > 0 || new > 0 {
+        let line = line_at(patch, at)
+        let c: u8 = if line.len == 0 { 0 } else { line[0] }
+        if c == ' ' && old > 0 && new > 0 {
+            old -= 1
+            new -= 1
+        } else if c == '-' && old > 0 {
+            old -= 1
+        } else if c == '+' && new > 0 {
+            new -= 1
+        } else if !has_start(line, "\\ ") {
+            fail foreign_line(patch, at)
+        }
+        at += line.len + 1
+    }
+    // "No newline at end of file"
+    if has_start(line_at(patch, at), "\\ ") { at += line_at(patch, at).len + 1 }
+    at
+}
+
+/// Reads `START,COUNT`, or `START` for one line, at `from`. Returns the count and where it ends, 0 when
+/// it isn't one.
+priv fn hunk_count(line: [u8], from: u64) -> (u64, u64) {
+    let count: u64 = 0
+    let digits: u64 = 0
+    let comma = false
+    let i = from
+    while i < line.len {
+        if std.text.is_ascii_digit(line[i]) && digits < 15 {
+            count = count * 10 + (line[i] - '0').to_u64()
+            digits += 1
+        } else if line[i] == ',' && !comma && digits > 0 {
+            comma = true
+            count = 0
+            digits = 0
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 { return (0, 0) }
+    (if comma { count } else { 1 }, i)
+}
+
+priv fn line_end(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len && bytes[i] != '\n' { i += 1 }
+    i
+}
+
+priv fn has_start(line: [u8], start: str) -> bool {
+    if line.len < start.len() { return false }
+    for i in 0..start.len() {
+        if line[i] != start.byte(i) { return false }
+    }
+    true
+}
+
+/// Never overflows: past the limit the exact number doesn't matter.
+priv fn add_size(a: u64, b: u64) -> u64 {
+    if b > MAX_UNPACKED || a > MAX_UNPACKED { MAX_UNPACKED + 1 } else { a + b }
+}
+
+priv fn broken_binary() -> EngineError {
+    results_refused("it has a binary part that can't be read")
+}
+
+priv fn declared_size(digits: [u8]) -> u64 fails { EngineError } {
+    if digits.len == 0 || digits.len > 15 { fail broken_binary() }
+    let n: u64 = 0
+    for i in 0..digits.len {
+        if !std.text.is_ascii_digit(digits[i]) { fail broken_binary() }
+        n = n * 10 + (digits[i] - '0').to_u64()
+    }
+    n
+}
+
+/// The size of the file that the delta with its data at `from` makes. A few bytes can make a big one.
+priv fn delta_result(patch: [u8], from: u64) -> u64 fails { EngineError } {
+    let packed: Vec<u8> = []
+    let at = from
+    // More than any header of compressed data needs.
+    for _ in 0..12 {
+        let end = line_end(patch, at)
+        if end == at || at >= patch.len { break }
+        unpack_base85(patch[at..end], mut packed)?
+        at = end + 1
+    }
+    let head: Vec<u8> = []
+    try {
+        let _ = std.compress.deflate.inflate_zlib_prefix_into(packed, std.compress.deflate.Options { max_out: 20 }, mut head)?
+    } catch {
+        _ => fail broken_binary()
+    }
+    // Two numbers in groups of 7 bits, the lowest first: the old size and the new one.
+    let i: u64 = 0
+    while i < head.len() && head[i] >= 128 { i += 1 }
+    i += 1
+    let size: u64 = 0
+    let scale: u64 = 1
+    while i < head.len() && scale < 1_000_000_000_000 {
+        size += (head[i] & 127).to_u64() * scale
+        if head[i] < 128 { return size }
+        scale = scale * 128
+        i += 1
+    }
+    fail broken_binary()
+}
+
+/// Reads one line of Git's binary data: a letter for the length, then 5 characters for each 4 bytes.
+priv fn unpack_base85(line: [u8], mut out: Vec<u8>) fails { EngineError } {
+    let c = line[0]
+    let len: u64 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 1 } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 27 } else { 0 }
+    if len == 0 || line.len != 1 + (len + 3) / 4 * 5 { fail broken_binary() }
+    for group in 0..(len + 3) / 4 {
+        let value: u64 = 0
+        for i in 0..5 {
+            let digit = base85_digit(line[1 + group * 5 + i])
+            if digit == 85 { fail broken_binary() }
+            value = value * 85 + digit
+        }
+        if value > 4_294_967_295 { fail broken_binary() }
+        for i in 0..std.num.min(4, len - group * 4) {
+            let divisor: u64 = if i == 0 { 16_777_216 } else if i == 1 { 65_536 } else if i == 2 { 256 } else { 1 }
+            out.push((value / divisor % 256).to_u8())
+        }
+    }
+}
+
+/// 85 for a character that isn't one.
+priv fn base85_digit(c: u8) -> u64 {
+    for i in 0..BASE85.len() {
+        if BASE85.byte(i) == c { return i }
+    }
+    85
+}

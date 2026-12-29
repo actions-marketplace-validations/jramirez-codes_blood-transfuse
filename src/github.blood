@@ -1,0 +1,435 @@
+namespace transfuse
+
+const GH_TIMEOUT_S: u64 = 120
+
+/// What `gh` needs to talk about one repository.
+pub struct Github {
+    /// `owner/name`.
+    pub repo: str
+    pub token: str
+    /// A folder of this run's own: the HOME of `gh`, and the place for its input files.
+    pub home: str
+}
+
+/// One commit of the bot's branch that the default branch doesn't have.
+@derive(Eq, Show, std.Json)
+pub struct BranchCommit {
+    pub sha: str
+    pub tree: str
+    pub parents: Vec<str>
+    /// Email addresses.
+    pub author: str
+    pub committer: str
+}
+
+/// The bot's branch on GitHub.
+@derive(Eq, Show)
+pub struct BotBranch {
+    pub sha: str
+    pub commits: Vec<BranchCommit>
+}
+
+/// A pull request from the bot's branch.
+@derive(Eq, Show, std.Json)
+pub struct Pull {
+    pub number: u64
+    /// `open` or `closed`.
+    pub state: str
+    pub merged: bool
+    pub draft: bool
+    pub title: str
+    pub body: str
+    /// The last commit of its branch, for a closed one as it was then.
+    pub head: str
+    /// The branch it is for.
+    pub base: str
+    /// The repository its branch is in, unknown when that was deleted.
+    pub repo: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum PullPlan {
+    Create
+    Update { pull: Pull }
+    /// A person closed the pull request for this same upgrade.
+    Declined { number: u64 }
+}
+
+/// What a pull request should look like.
+pub struct PullText {
+    pub title: str
+    pub body: str
+    pub draft: bool
+}
+
+pub fn read_default_branch(github: Github) -> str needs { Runner } fails { EngineError } {
+    let what = "read the default branch of ${github.repo}"
+    let text = gh_text(github, what, ["api", "repos/${github.repo}", "--jq", ".default_branch"])?
+    let name = gh_line(text)
+    let odd = name.is_empty()
+    for i in 0..name.len() {
+        // A space, a control byte or DEL.
+        if name.byte(i) <= 32 || name.byte(i) == 127 { odd = true }
+    }
+    if odd { fail EngineError { message: "could not $what: GitHub gave no usable name" } }
+    name
+}
+
+/// The commit the default branch is at now.
+pub fn read_default_tip(github: Github) -> str needs { Runner } fails { EngineError } {
+    let what = "read the last commit of the default branch"
+    let sha = gh_line(gh_text(github, what, ["api", "repos/${github.repo}/commits/HEAD", "--jq", ".sha"])?)
+    if !gh_is_sha(sha) { fail gh_unreadable(what) }
+    sha
+}
+
+/// The bot's branch `branch` as it is now, `.None` when there is none. `head` is a commit of the
+/// default branch.
+pub fn read_bot_branch(github: Github, branch: str, head: str) -> Option<BotBranch> needs { Runner } fails { EngineError } {
+    let what = "look for the branch $branch"
+    // This also lists longer names that start with `branch`.
+    let text = gh_text(github, what, [
+        "api", "repos/${github.repo}/git/matching-refs/heads/$branch", "--jq", "[.[] | {ref, sha: .object.sha}]",
+    ])?
+    let refs = try { std.json.decode<Vec<GhRef>>(text)? } catch {
+        std.json.Bad { .. } => fail gh_unreadable(what)
+    }
+    let wanted = "refs/heads/$branch"
+    for found in refs {
+        if found.ref != wanted { continue }
+        if !gh_is_sha(found.sha) {
+            fail EngineError { message: "could not $what: GitHub gave a commit id that isn't one" }
+        }
+        let commits = gh_commits(github, head, found.sha)?
+        return .Some(BotBranch { sha: found.sha.clone(), commits: move commits })
+    }
+    .None
+}
+
+/// Whether a person may have work on the branch. The bot only ever has one commit there.
+pub fn changed_by_person(commits: Vec<BranchCommit>, bot_email: str) -> bool {
+    if commits.len() > 1 { return true }
+    for commit in commits {
+        if commit.author != bot_email || commit.committer != bot_email { return true }
+    }
+    false
+}
+
+/// The pull requests from `branch` of this repository to `base`, the newest first.
+pub fn read_pulls(github: Github, branch: str, base: str) -> Vec<Pull> needs { Runner } fails { EngineError } {
+    let what = "list the pull requests from $branch"
+    let owner = github.repo.split("/").get_cloned(0) ?? ""
+    let text = gh_text(github, what, [
+        "api", "repos/${github.repo}/pulls?head=$owner:$branch&state=all&sort=created&direction=desc&per_page=100",
+        "--jq", "[.[] | {number, state, merged: (.merged_at != null), draft, title, body: (.body // \"\"), head: .head.sha, base: .base.ref, repo: .head.repo.full_name}]",
+    ])?
+    let all = try { std.json.decode<Vec<Pull>>(text)? } catch {
+        std.json.Bad { .. } => fail gh_unreadable(what)
+    }
+    own_pulls(all, github.repo, base)
+}
+
+/// Leaves out what isn't the bot's: a fork can have a branch of the same name, and a person can open
+/// a pull request from the bot's branch to another one.
+pub fn own_pulls(pulls: Vec<Pull>, repo: str, base: str) -> Vec<Pull> {
+    let own: Vec<Pull> = []
+    for pull in pulls {
+        let .Some(from) = pull.repo.clone() else { continue }
+        if std.text.eq_ignore_ascii_case(from, repo) && pull.base == base { own.push(pull.clone()) }
+    }
+    own
+}
+
+/// What to do for an upgrade. `pulls` are the bot's own, the newest first. `tip` is the commit its
+/// branch is at, if there is a branch.
+pub fn plan_pull(pulls: Vec<Pull>, tip: Option<str>, upgrade: Upgrade) -> PullPlan {
+    for pull in pulls {
+        if pull.state == "open" { return .Update(pull.clone()) }
+    }
+    let .Some(last) = pulls.get_cloned(0) else { return .Create }
+    // GitHub also closes a pull request when its branch is deleted. That asks for a new one.
+    if last.merged { return .Create }
+    // The branch is there again when a run could push it, but not open the pull request.
+    if tip != .Some(last.head.clone()) { return .Create }
+    if upgrade_of(last) == .Some(upgrade.clone()) { .Declined(last.number) } else { .Create }
+}
+
+/// What the bot opened a pull request for, as far as people left that readable.
+priv fn upgrade_of(pull: Pull) -> Option<Upgrade> {
+    if find_marker(pull.body) is .Some(marker) { return .Some(Upgrade { from: marker.from.clone(), to: marker.to.clone() }) }
+    let words = pull.title.split(" ")
+    if words.len() != 6 { return .None }
+    let upgrade = Upgrade { from: words[3].clone(), to: words[5].clone() }
+    if upgrade_title(upgrade) == pull.title { .Some(upgrade) } else { .None }
+}
+
+/// The newest pull request, or an open one, if it is for a newer Blood version than `to`: then results
+/// for `to` are old ones. A closed one only counts while the branch, at `tip`, is still at its head, so
+/// that deleting the branch allows an older version.
+pub fn newer_pull(pulls: Vec<Pull>, tip: Option<str>, to: str) -> Option<u64> {
+    let .Some(ours) = parse_version(to) else { return .None }
+    for i in 0..pulls.len() {
+        if pulls[i].state != "open" && (i > 0 || tip != .Some(pulls[i].head.clone())) { continue }
+        let .Some(upgrade) = upgrade_of(pulls[i]) else { continue }
+        let .Some(theirs) = parse_version(upgrade.to) else { continue }
+        if theirs > ours { return .Some(pulls[i].number) }
+    }
+    .None
+}
+
+/// Whether all that is on the branch at `tip` went into the default branch with the last pull
+/// request. After a squash the commits themselves don't show that.
+pub fn is_merged(pulls: Vec<Pull>, tip: str) -> bool {
+    for pull in pulls {
+        if pull.state == "open" { return false }
+    }
+    let .Some(last) = pulls.get_view(0) else { return false }
+    last.merged && last.head == tip
+}
+
+/// From one Blood version to another, as text.
+@derive(Eq, Show)
+pub struct Upgrade {
+    pub from: str
+    pub to: str
+}
+
+pub fn upgrade_title(upgrade: Upgrade) -> str {
+    "Upgrade Blood from ${upgrade.from} to ${upgrade.to}"
+}
+
+/// An invisible last line in the text of a pull request. It names the result and the commit that the
+/// title, the text and the draft state are about.
+@derive(Eq, Show)
+pub struct Marker {
+    pub from: str
+    pub to: str
+    /// `clean` or `needs_work`.
+    pub status: str
+    pub commit: str
+}
+
+const MARKER_START: str = "<!-- blood-transfuse "
+
+pub fn marker_line(marker: Marker) -> str {
+    "${MARKER_START}from=${marker.from} to=${marker.to} status=${marker.status} commit=${marker.commit} -->"
+}
+
+/// The last marker in `body`: text of the project stands before the bot's own.
+pub fn find_marker(body: str) -> Option<Marker> {
+    let parts = body.split(MARKER_START)
+    if parts.len() < 2 { return .None }
+    let rest = parts[parts.len() - 1].clone()
+    let words = rest.split(" ")
+    if words.len() < 5 || !words[4].starts_with("-->") { return .None }
+    if !words[0].starts_with("from=") || !words[1].starts_with("to=") { return .None }
+    if !words[2].starts_with("status=") || !words[3].starts_with("commit=") { return .None }
+    .Some(Marker {
+        from: words[0].replace("from=", ""),
+        to: words[1].replace("to=", ""),
+        status: words[2].replace("status=", ""),
+        commit: words[3].replace("commit=", ""),
+    })
+}
+
+@derive(Copy)
+pub struct NewPull {
+    pub number: u64
+    /// Never true in a repository that has no drafts.
+    pub draft: bool
+}
+
+/// Opens a pull request from `branch` to `base`.
+pub fn create_pull(github: Github, branch: str, base: str, text: PullText) -> NewPull needs { Runner, std.sys.Fs } fails { EngineError } {
+    let what = "open a pull request from $branch"
+    let request = GhNewPull {
+        title: text.title.clone(),
+        head: branch.clone(),
+        base: base.clone(),
+        body: text.body.clone(),
+        draft: text.draft,
+    }
+    let path = gh_input(github, std.json.encode(request))?
+    let words: Vec<str> = ["api", "--method", "POST", "repos/${github.repo}/pulls", "--input", path.clone(), "--jq", ".number"]
+    let ran = gh_run(github, words)
+    // Private repositories on the free plan have no drafts. The body says that it needs work.
+    if text.draft && ran.outcome != .Exited(0) && gh_problem(github, ran).contains("Draft pull requests are not supported") {
+        request.draft = false
+        let _ = gh_input(github, std.json.encode(request))?
+        ran = gh_run(github, words)
+    }
+    let line = gh_line(gh_output(github, what, ran)?)
+    for i in 0..line.len() {
+        if !std.text.is_ascii_digit(line.byte(i)) { fail gh_unreadable(what) }
+    }
+    let number = try { std.num.parse_u64(line)? } catch {
+        std.Malformed { .. } => fail gh_unreadable(what),
+        std.Overflow => fail gh_unreadable(what)
+    }
+    NewPull { number, draft: request.draft }
+}
+
+/// Replaces the title and the text of a pull request.
+pub fn write_pull(github: Github, number: u64, title: str, body: str) needs { Runner, std.sys.Fs } fails { EngineError } {
+    let path = gh_input(github, std.json.encode(GhPullText { title: title.clone(), body: body.clone() }))?
+    let _ = gh_text(github, "update pull request #$number", [
+        "api", "--method", "PATCH", "repos/${github.repo}/pulls/$number", "--input", path.clone(),
+    ])?
+}
+
+pub fn mark_ready(github: Github, number: u64) needs { Runner } fails { EngineError } {
+    let _ = gh_text(github, "mark pull request #$number ready for review", ["pr", "ready", "$number", "--repo", github.repo.clone()])?
+}
+
+@derive(Eq, Show)
+pub enum Drafted {
+    Done
+    /// The repository has no drafts.
+    Unsupported
+    /// GitHub said no, for a reason that may pass or not.
+    Refused { why: str }
+}
+
+/// Turns a pull request into a draft. Fails when GitHub gave no answer to that at all.
+pub fn make_draft(github: Github, number: u64) -> Drafted needs { Runner } fails { EngineError } {
+    let what = "turn pull request #$number into a draft"
+    let ran = gh_run(github, ["pr", "ready", "$number", "--repo", github.repo.clone(), "--undo"])
+    if ran.outcome == .Exited(0) { return .Done }
+    let why = gh_problem(github, ran)
+    // Only so does `gh` pass on GitHub's answer to this request. It looks the pull request up before, and
+    // a bare "GraphQL: " is about that.
+    let passing = why.contains("rate limit") || why.contains("Something went wrong")
+    if why.starts_with("API call failed: GraphQL: ") && !passing {
+        // GitHub doesn't document its words for this. They are known from new pull requests.
+        if why.contains("Draft pull requests are not supported") { return .Unsupported }
+        return .Refused("could not $what: $why")
+    }
+    fail EngineError { message: "could not $what: $why" }
+}
+
+/// One entry of GitHub's list of matching refs.
+@derive(std.Json)
+priv struct GhRef {
+    ref: str
+    sha: str
+}
+
+@derive(std.Json)
+priv struct GhNewPull {
+    title: str
+    head: str
+    base: str
+    body: str
+    draft: bool
+}
+
+@derive(std.Json)
+priv struct GhPullText {
+    title: str
+    body: str
+}
+
+/// Runs `gh` with an environment of its own: nothing of this process's reaches it.
+priv fn gh_run(github: Github, words: Vec<str>) -> Ran needs { Runner } {
+    let argv: Vec<str> = ["gh"]
+    argv.append_cloned(words)
+    let env: Vec<str> = [
+        "PATH=$DEFAULT_PATH",
+        "HOME=${github.home}",
+        "GH_CONFIG_DIR=${github.home}/gh",
+        "GH_HOST=github.com",
+        "GH_TOKEN=${github.token}",
+        "GH_PROMPT_DISABLED=1",
+        "GH_NO_UPDATE_NOTIFIER=1",
+        "NO_COLOR=1",
+        "LANG=C.UTF-8",
+    ]
+    Runner.run(Request { argv: move argv, cwd: github.home.clone(), env: .Some(move env), timeout_s: GH_TIMEOUT_S })
+}
+
+/// Why `gh` failed, without the token should it ever repeat it.
+priv fn gh_problem(github: Github, ran: Ran) -> str {
+    let why = git_problem(ran)
+    let details = gh_details(ran.stdout)
+    if details != "" { why = "$why: ${one_line(shorten(details, 600))}" }
+    if github.token.is_empty() { return why }
+    why.replace(github.token, "***")
+}
+
+/// The `errors` in GitHub's answer. For those, `gh` itself only says "Validation Failed" on stderr
+/// and leaves the answer on stdout.
+priv fn gh_details(stdout: [u8]) -> str {
+    let answer = try { std.json.Value.parse_bytes(stdout)? } catch { std.json.Bad { .. } => return "" }
+    let .Some(errors) = answer.get_view("errors") else { return "" }
+    if !errors.is_array() { return "" }
+    let all: Vec<str> = []
+    for i in 0..errors.len() {
+        let .Some(one) = errors.at_view(i) else { break }
+        if one.as_str() is .Some(text) {
+            all.push(move text)
+            continue
+        }
+        let words: Vec<str> = []
+        for name in ["message", "field", "code"] {
+            let .Some(value) = one.get_view(name) else { continue }
+            if value.as_str() is .Some(text) { words.push(move text) }
+        }
+        all.push(std.text.join(words, " "))
+    }
+    std.text.join(all, "; ")
+}
+
+/// What a finished `gh` printed, if it succeeded.
+priv fn gh_output(github: Github, what: str, ran: Ran) -> str fails { EngineError } {
+    if ran.outcome != .Exited(0) {
+        fail EngineError { message: "could not $what: ${gh_problem(github, ran)}" }
+    }
+    try { std.text.from_utf8_slice(ran.stdout.view_of())? } catch {
+        std.Malformed { .. } => fail gh_unreadable(what)
+    }
+}
+
+priv fn gh_text(github: Github, what: str, words: Vec<str>) -> str needs { Runner } fails { EngineError } {
+    gh_output(github, what, gh_run(github, words))?
+}
+
+priv fn gh_unreadable(what: str) -> EngineError {
+    EngineError { message: "could not $what: gh gave an unreadable answer" }
+}
+
+/// `text` without one line end.
+priv fn gh_line(text: str) -> str {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    text[..end].clone()
+}
+
+priv fn gh_is_sha(text: str) -> bool {
+    if text.len() != 40 && text.len() != 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+/// The commits of `sha` that `head` doesn't have.
+priv fn gh_commits(github: Github, head: str, sha: str) -> Vec<BranchCommit> needs { Runner } fails { EngineError } {
+    let what = "compare the bot's branch with the default branch"
+    let text = gh_text(github, what, [
+        "api", "repos/${github.repo}/compare/$head...$sha", "--jq",
+        "[.commits[] | {sha, tree: .commit.tree.sha, parents: [.parents[].sha], author: .commit.author.email, committer: .commit.committer.email}]",
+    ])?
+    try { std.json.decode<Vec<BranchCommit>>(text)? } catch {
+        std.json.Bad { .. } => fail gh_unreadable(what)
+    }
+}
+
+/// Writes what `gh api --input` reads, and returns its path.
+priv fn gh_input(github: Github, json: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    make_dir(github.home)?
+    let path = std.path.join(github.home, "pull.json")
+    try { std.sys.write_text(path, json)? } catch {
+        e => fail io_error("could not write", e)
+    }
+    path
+}

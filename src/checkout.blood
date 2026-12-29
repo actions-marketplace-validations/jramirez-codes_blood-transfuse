@@ -14,7 +14,7 @@ pub fn git_problem(ran: Ran) -> str {
     match ran.outcome {
         .Exited(code) => {
             let said = std.text.from_utf8_lossy(ran.stderr)
-            let line = shorten(said.trim(), 600)
+            let line = one_line(shorten(said.trim(), 600))
             if line == "" { "it exited with $code" } else { line }
         }
         .Signalled(number) => "it was stopped by signal $number",
@@ -119,8 +119,43 @@ pub struct Changes {
     pub left_out: Vec<ManualWork> = []
 }
 
+/// The lines of `git add` that name what it skipped though it exited with 0. Other warnings, such
+/// as about line ends, lose nothing.
+priv fn unread_lines(said: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in said.lines() {
+        if line.starts_with("warning: could not open directory '") ||
+            line.starts_with("warning: unable to access '") ||
+            line.ends_with(": Permission denied") {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+/// The folders the tree `start` leaves to other repositories.
+priv fn gitlinks(copy: str, env: Option<Vec<str>>, start: str) -> Vec<str> needs { Runner } fails { EngineError } {
+    let listed = std.text.from_utf8_lossy(git(copy, env, ["ls-tree", "-r", "-z", "--full-tree", start.clone()])?)
+    let names: Vec<str> = []
+    for entry in listed.split("\0") {
+        if !entry.starts_with("160000 ") { continue }
+        let tab = entry.find("\t") ?? entry.len()
+        if tab < entry.len() { names.push(entry[tab + 1..].clone()) }
+    }
+    names
+}
+
+/// Whether anything is in the folder at `path`, or could be: one that can't be read counts.
+priv fn holds_something(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind == .Dir && try { std.sys.Fs.list(path)?.len() > 0 } catch { std.sys.IoError { .. } => true }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// What differs between the tree `start` and the files in `copy`. `prefix` is the project's folder.
-pub fn read_changes(base: Base, start: str, copy: str, prefix: str) -> Changes needs { Runner } fails { EngineError } {
+pub fn read_changes(base: Base, start: str, copy: str, prefix: str) -> Changes needs { Runner, std.sys.Fs } fails { EngineError } {
     let env = work_env(base, copy)
     let left_out: Vec<ManualWork> = []
     let _ = git(copy, env, ["read-tree", start.clone()])?
@@ -130,6 +165,12 @@ pub fn read_changes(base: Base, start: str, copy: str, prefix: str) -> Changes n
         left_out.push(ManualWork { message: "Git could not read some changed files, so they are not in the patch: ${git_problem(added)}" })
     } else if added.outcome != .Exited(0) {
         fail EngineError { message: "git add failed: ${git_problem(added)}" }
+    } else {
+        let unread = unread_lines(std.text.from_utf8_lossy(added.stderr))
+        if !unread.is_empty() {
+            let said = shorten(std.text.join(unread, "; "), 600)
+            left_out.push(ManualWork { message: "Git could not read some folders or files, so changes in them are not in the patch: $said" })
+        }
     }
 
     let words: Vec<str> = [
@@ -153,6 +194,16 @@ pub fn read_changes(base: Base, start: str, copy: str, prefix: str) -> Changes n
             left_out.push(ManualWork {
                 path: move name,
                 message: "is a Git repository of its own, so its files are not in the patch",
+            })
+        }
+    }
+    // Git never looks inside a submodule's folder that has no repository, and the copy's start empty.
+    for name in gitlinks(copy, env, start)? {
+        if (left_out.any { work => work.path == name }) { continue }
+        if holds_something(std.path.join(copy, name)) {
+            left_out.push(ManualWork {
+                path: name.clone(),
+                message: "is a submodule, and files written into it are not in the patch",
             })
         }
     }
