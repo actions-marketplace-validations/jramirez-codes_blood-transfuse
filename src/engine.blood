@@ -87,16 +87,21 @@ priv fn command_report(f: Finished) -> CommandReport {
 }
 
 /// `Clean` and `CleanWithAdvice` need proof: every step worked, nothing is left to do, and the upgraded
-/// project checks and passes its tests.
+/// project checks and passes its tests and its own commands.
 pub fn status_of(commands: Vec<CommandReport>, failures: Failures, pin_held: bool, manual: u64, advice: u64) -> Status {
     if pin_held || manual > 0 || !failures.new.is_empty() || !failures.not_judged.is_empty() { return .NeedsWork }
     let after: u64 = 0
+    // `check`, `test` and as many of the project's own commands as ran before the upgrade.
+    let expected: u64 = 2
     for c in commands {
-        if c.phase == .Before { continue }
+        if c.phase == .Before {
+            if is_verify(c.command) { expected += 1 }
+            continue
+        }
         if !c.ok { return .NeedsWork }
         if c.phase == .After { after += 1 }
     }
-    if after != 2 { return .NeedsWork }
+    if after != expected { return .NeedsWork }
     if advice > 0 { .CleanWithAdvice } else { .Clean }
 }
 

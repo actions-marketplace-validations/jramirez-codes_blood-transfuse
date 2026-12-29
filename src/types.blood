@@ -111,7 +111,8 @@ pub enum Phase {
 @derive(std.Json)
 pub struct CommandReport {
     pub phase: Phase
-    /// The words after `blood`, such as `pkg update`.
+    /// The words after `blood`, such as `pkg update`, or one of the project's own commands after
+    /// `VERIFY_PREFIX`: untrusted.
     pub command: str
     pub toolchain: str
     /// `exited`, `signalled`, `timed_out` or `could_not_run`.

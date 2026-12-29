@@ -1,0 +1,28 @@
+namespace transfuse
+
+/// Starts the name of each of the project's own commands in a report, before its line. The commands of
+/// Blood itself never have it, so a project's command can't pass for `check` or `test`.
+pub const VERIFY_PREFIX: str = "verify: "
+
+/// Why a command was not run: it may need what an earlier one should have made.
+pub const VERIFY_SKIPPED: str = "not run, because an earlier verify command did not pass"
+
+/// One of the project's own commands, run after `blood check` and `blood test`.
+@derive(Eq, Show)
+pub struct VerifyCommand {
+    /// As it was given, without spaces around it.
+    pub line: str
+    /// The program and its arguments, at least one.
+    pub words: Vec<str>
+}
+
+/// Whether `command`, a name from a report, is one of the project's own commands.
+pub fn is_verify(command: str) -> bool {
+    command.starts_with(VERIFY_PREFIX)
+}
+
+/// Reads the `verify` setting, one command per line.
+pub fn parse_verify(text: str) -> Vec<VerifyCommand> fails { UsageError } {
+    if text.trim() == "" { return [] }
+    fail UsageError { message: "--verify is not supported yet" }
+}

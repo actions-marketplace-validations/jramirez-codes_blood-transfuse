@@ -5,11 +5,13 @@ pub struct Options {
     pub from: Option<semver.Version> = .None
     pub to: Option<semver.Version> = .None
     pub out: str = ".blood-transfuse"
-    /// For each `blood` command.
+    /// For each `blood` command, and each one of `verify`.
     pub timeout_s: u64 = 900
     pub toolchains: Option<str> = .None
     /// Whether to add the dependency entries the new compiler asks for.
     pub add_deps: bool = true
+    /// The project's own commands, run after `blood check` and `blood test`.
+    pub verify: Vec<VerifyCommand> = []
 }
 
 /// For `blood-transfuse publish`.
