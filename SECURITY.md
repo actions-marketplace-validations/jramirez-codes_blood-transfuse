@@ -17,7 +17,8 @@ An upgrade runs a project's code and tests, and those can come from anywhere. Th
   Each `blood` command gets a small fixed environment without tokens, and its own home folder. This is not a sandbox: the
   code can use the network and whatever else the runner's user can reach.
 - **The `publish` job never runs project code and doesn't trust the results.** It gets the patch and the report, checks both,
-  and refuses the whole patch if a file in it is outside the project, in `.git` or `.github`, a link or a submodule. Its
+  and refuses the whole patch if a file in it is outside the project, in `.git` or `.github`, a link or a submodule. It also
+  refuses a report whose status says more than its contents, such as `clean` with failures or work left to do. Its
   token can write, but it only pushes the branch `blood-transfuse/upgrade` and never merges.
 - **It never grants powers.** When it adds missing dependency entries, it never adds `caps`, `allow_ffi` or the like. What
   needs them is left for you.

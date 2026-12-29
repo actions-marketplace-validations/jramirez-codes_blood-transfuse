@@ -28,7 +28,7 @@ the official migrations, tests the project before and after, and shows which fai
    `package.blood`.
 4. **Compare.** Checks and tests again, then sorts failures into new, already there, fixed and not judged. If the old
    version could not load the packages, nothing can be compared: failures are not judged, and the results say why.
-5. **PR.** Opens one pull request with the changes and what is left to do by hand.
+5. **PR.** Opens one pull request with the changes, what is left to do by hand, and the compiler's advice.
 
 It works on a copy, so your checkout is never changed. It never merges anything.
 
@@ -42,13 +42,18 @@ It does the mechanical part of an upgrade and lists the rest. Expect to finish t
 
 We tried it on eight public projects, going from Blood 0.0.21–0.0.25 to 0.0.26:
 
-- None came out ready to merge without any manual work.
+- One passed `blood check` and all its tests with nothing left to do by hand, only advice from the compiler to read. The
+  others needed more work.
 - We tried adding missing dependency entries on the four projects that needed it. `blood check` then passed on two. The other
   two still failed, in part because some packages need powers, which the bot never grants.
 
 So the first pull request will probably be a draft. It shows the checks and tests before and after, the new failures and
 what is left to do by hand. Read all of its changes before you merge, also when everything passes: it knows only what the
 compiler and your tests say.
+
+**Advice is not unfinished work.** `blood rewrite` also notes what changed in the new version where your project may use it.
+Most of these notes need no change, so they don't make the pull request a draft. When check and tests pass and there is
+advice, the pull request is ready and says so near the top. Read the advice: behaviour can change without a failing test.
 
 If it left something that it could have done, [tell us](https://github.com/jramirez-codes/blood-transfuse/issues/new/choose).
 
@@ -183,8 +188,10 @@ It upgrades a temporary copy of the committed project and never changes your che
 
 - `changes.patch`: apply it with `git apply` from the root of the repository. It is empty when nothing had to change, and
   `git apply` refuses an empty patch.
-- `report.json`: every command (except the extra runs that add missing dependency entries), and which failures are new,
-  already there, fixed or not judged.
+- `report.json`: every command (except the extra runs that add missing dependency entries), which failures are new,
+  already there, fixed or not judged, what is left to do by hand (`manual_work`) and the compiler's advice (`advice`). Advice
+  is grouped by symbol and message, with a count and the first 5 places. It lists at most 500 items, and `advice_left_out`
+  says how many more there were.
 - `pr_body.md`: the same for people, as a pull request text.
 
 | Option | Default |
@@ -199,8 +206,15 @@ It upgrades a temporary copy of the committed project and never changes your che
 Each run first removes the results of the last one. It stops if `--out` has files with these names that it may not have
 written itself, or that Git tracks.
 
-It exits with 0 when it finished (`status` in `report.json` is `up_to_date`, `clean` or `needs_work`), 1 when it failed itself
-and 2 for wrong usage.
+It exits with 0 when it finished, 1 when it failed itself and 2 for wrong usage. When it finished, `status` in `report.json`
+is one of these:
+
+| Status | Meaning | Pull request |
+|---|---|---|
+| `up_to_date` | there is no newer version | none |
+| `clean` | every step worked, check and tests pass, nothing is left to do | ready |
+| `clean_with_advice` | the same, and there is advice to read | ready |
+| `needs_work` | something failed, was not judged or is left to do by hand | draft |
 
 The project's code and tests run on your machine, without your environment variables but not in a sandbox.
 `blood-transfuse publish [PROJECT_DIR] [--results DIR]` is the second job's command, see `blood-transfuse --help`.

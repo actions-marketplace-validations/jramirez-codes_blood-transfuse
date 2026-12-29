@@ -1,0 +1,49 @@
+namespace transfuse
+
+priv fn advice_note(symbol: str, message: str, line: u64) -> ManualWork {
+    ManualWork { path: "a.blood", line, column: 2, symbol: symbol.clone(), message: message.clone() }
+}
+
+test "advice: grouped by symbol and message, with a count and the first places" {
+    let notes = [advice_note("s", "m", 9 - i) for i in 0u64..7]
+    notes.push(advice_note("s", "other", 1))
+    notes.push(advice_note("t", "m", 1))
+    notes.push(ManualWork { message: "alone" })
+    notes.push(advice_note("s", "m", 1))
+    let grouped = group_advice(notes)
+    assert grouped.left_out == 0 && grouped.items.len() == 4
+    let first: view Advice = grouped.items[0]
+    assert first.symbol == "s" && first.message == "m" && first.count == 8
+    // In the order of the notes.
+    assert first.places.len() == 5
+    for i in 0u64..5 { assert first.places[i] == AdvicePlace { path: "a.blood", line: 9 - i, column: 2 } }
+    // The first item of every symbol goes before the second one of any.
+    assert std.text.join([item.message.clone() for item in grouped.items], "|") == "m|m|alone|other"
+    assert grouped.items[2] == Advice { message: "alone", count: 1 }
+    assert group_advice([]).items.is_empty()
+}
+
+test "advice: one symbol with very many notes doesn't push others out" {
+    let notes = [advice_note("loud", "same", i) for i in 0u64..1672]
+    for i in 0u64..900 { notes.push(advice_note("wordy", "message $i", i)) }
+    for i in 0u64..53 { notes.push(advice_note("rare$i", "m", i)) }
+    let grouped = group_advice(notes)
+    assert grouped.items.len() == 500 && grouped.left_out == 454
+    assert grouped.items[0].symbol == "loud" && grouped.items[0].count == 1672 && grouped.items[0].places.len() == 5
+    for i in 0u64..53 { assert grouped.items[i + 2].symbol == "rare$i" }
+    assert grouped.items[55].message == "message 1" && grouped.items[499].message == "message 445"
+}
+
+test "advice: exactly as many items as fit" {
+    let grouped = group_advice([advice_note("s$i", "m", i) for i in 0u64..500])
+    assert grouped.items.len() == 500 && grouped.left_out == 0
+}
+
+test "advice: long text is shortened" {
+    let long = "x".repeat(9000)
+    let grouped = group_advice([ManualWork { path: long.clone(), symbol: long.clone(), message: long.clone() }])
+    let item: view Advice = grouped.items[0]
+    for text in [item.symbol.clone(), item.message.clone(), item.places[0].path.clone()] {
+        assert text.len() < 4100 && text.contains("bytes left out")
+    }
+}
