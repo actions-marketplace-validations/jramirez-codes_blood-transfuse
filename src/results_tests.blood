@@ -192,6 +192,22 @@ test "results: why there is no baseline" {
     assert results_test_refused(current) == "report.json is not usable: it says up_to_date, but lists work"
 }
 
+test "results: a renewed package.lock needs a first fetch that failed" {
+    let wrong = "report.json is not usable: it says that package.lock was renewed, but the first fetch does not call for it"
+    let report = results_test_clean()
+    report.lock_renewed = true
+    assert results_test_refused(report) == wrong
+    report.commands[0].ok = false
+    report.commands[0].exit_code = .Some(1)
+    assert results_test_refused(report) == ""
+    report.commands[0].outcome = "timed_out"
+    report.commands[0].exit_code = .None
+    assert results_test_refused(report) == wrong
+    let current = results_test_current()
+    current.lock_renewed = true
+    assert results_test_refused(current) == "report.json is not usable: it says up_to_date, but lists work"
+}
+
 test "results: added dependency entries" {
     let added = AddedDep { file: "package.blood", package: "exec", list: .Deps }
     let report = results_test_clean()

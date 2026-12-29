@@ -50,6 +50,13 @@ priv fn report_body(report: Report, blocks: bool) -> str {
         parts.push(report_fence(report_line(report.no_baseline)))
     }
 
+    if report.lock_renewed {
+        parts.push("### The baseline used a renewed package.lock")
+        parts.push(
+            "Blood ${report.from} refused the refs in the committed package.lock, so its own blood pkg update renewed the file for the runs before the upgrade. Their results can differ from what is committed. Nothing else used that file.",
+        )
+    }
+
     if report.pin_held {
         parts.push("### The pin is not on ${report.to}")
         parts.push(

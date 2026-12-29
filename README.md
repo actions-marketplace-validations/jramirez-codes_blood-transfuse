@@ -24,6 +24,7 @@ the official migrations, tests the project before and after, and shows which fai
 
 1. **Spot.** Compares your `toolchain:` pin with the latest Blood release. If they match, it stops.
 2. **Baseline.** Runs `blood pkg fetch`, `blood check` and `blood test` on the version you use now.
+   If that version refuses the refs in `package.lock`, it renews the file for this step only, and the results say so.
 3. **Upgrade.** Runs `blood pkg update`, `blood pkg fetch`, `blood rewrite --to` and `blood lint --fix` with the new version.
    Between the rewrite and the lint fixes, it adds the dependency entries that the new compiler finds missing to
    `package.blood`.
@@ -128,7 +129,8 @@ upgrade. A pin saves you that.
 
 An upgrade runs 9 `blood` commands, each with this limit. Adding missing dependency entries takes more runs, which together
 get the time of one command. That is at most 10 times `timeout`, or 150 minutes by default, and the `upgrade` job's
-`timeout-minutes: 160` leaves 10 for the rest. With a higher `timeout`, also raise `timeout-minutes`: a job that GitHub stops
+`timeout-minutes: 160` leaves 10 for the rest. Renewing a stale `package.lock` for the baseline shares the time of the first
+`blood pkg fetch`, so it adds nothing. With a higher `timeout`, also raise `timeout-minutes`: a job that GitHub stops
 leaves no report.
 
 ### Limits
@@ -184,8 +186,9 @@ It upgrades a temporary copy of the committed project and never changes your che
 
 - `changes.patch`: apply it with `git apply` from the root of the repository. It is empty when nothing had to change, and
   `git apply` refuses an empty patch.
-- `report.json`: every command (except the extra runs that add missing dependency entries), and which failures are new,
-  already there, fixed or not judged.
+- `report.json`: every command (except the extra runs that add missing dependency entries or renew a stale `package.lock`), and
+  which failures are new, already there, fixed or not judged. `lock_renewed` says that the baseline used a renewed
+  `package.lock`, so it can differ from what is committed.
 - `pr_body.md`: the same for people, as a pull request text.
 
 | Option | Default |

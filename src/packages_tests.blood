@@ -80,6 +80,10 @@ test "packages: without a baseline later failures are not judged, and the result
         assert result(b, "report.json")?.contains("\"no_baseline\": \"blood pkg fetch with Blood 0.0.9 failed: $WRONG_LOCK\"")
         let body = result(b, "pr_body.md")?
         assert body.contains("### No baseline") && body.contains(WRONG_LOCK) && !body.contains("with both compilers")
+        assert !report.lock_renewed && !body.contains("renewed package.lock")
+        // The fetch failed: no run was cut short.
+        assert report.comparisons[1].note == "there is no baseline, so single tests could not be compared: ${report.no_baseline}"
+        assert !result(b, "report.json")?.contains("did not finish")
     }
 }
 
@@ -164,5 +168,106 @@ test "packages: a new compiler that stops at the lock file judges nothing that f
         let body = result(b, "pr_body.md")?
         assert body.contains("the new one stopped before the code: package.lock: `image` exceeds")
         assert !body.contains("among the old ones")
+    }
+}
+
+/// The old compiler refuses the committed package.lock until its own `pkg update` renewed it.
+const STALE_LOCK: str = r#"
+case "$name $2" in
+"pkg update") echo renewed > package.lock; echo junk > by_old_update ;;
+*) grep -q renewed package.lock || stop 'MESSAGE' ;;
+esac
+"#
+
+priv fn stale_bench(dir: str) -> Bench needs { Runner, std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let b = bench(dir, "", PACKAGE)?
+    put(std.path.join(b.repo, "package.lock"), "stale\n", 420)?
+    commit_all(b)
+    packages_first(b, "0.0.9", STALE_LOCK.replace("MESSAGE", WRONG_LOCK))?
+    b
+}
+
+test "packages: a stale lock file is renewed for the baseline only" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = stale_bench(t.path())?
+        // The copy that is upgraded starts from the committed file.
+        on(b, "0.0.10", "pkg", "[ \"$$(cat package.lock)\" = stale ] && [ ! -e by_old_update ] || exit 9")?
+        on(b, "0.0.10", "test", "tests '\"Failed\"'")?
+        let report = run_upgrade(b.options)?
+        assert calls(b, "0.0.9") == "pkg fetch\npkg update\npkg fetch\ncheck\n--json test\n"
+        assert report.lock_renewed && report.no_baseline == ""
+        assert names(report.failures.new) == "test:app.one" && names(report.failures.not_judged) == ""
+        assert report.commands.len() == 9 && !report.commands[0].ok && report.commands[0].output.contains(WRONG_LOCK)
+        assert report.commands[3].ok && report.commands[4].ok
+        let patch = result(b, "changes.patch")?
+        assert patch.contains("package.blood") && !patch.contains("package.lock") && !patch.contains("by_old_update")
+        assert result(b, "pr_body.md")?.contains("### The baseline used a renewed package.lock")
+        assert read_results(b.options.out)?.report.lock_renewed
+    }
+}
+
+test "packages: a stale lock file that can't be renewed leaves no baseline" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = stale_bench(t.path())?
+        on(b, "0.0.10", "check", CODE_ERROR)?
+        packages_first(b, "0.0.9", "[ \"$$2\" = update ] && exit 3; stop '$WRONG_LOCK'")?
+        let refused = run_upgrade(b.options)?
+        assert !refused.lock_renewed && refused.no_baseline == "blood pkg fetch with Blood 0.0.9 failed: $WRONG_LOCK"
+        assert names(refused.failures.not_judged) == "check:whole" && names(refused.failures.new) == ""
+
+        // The second fetch is the one that counts.
+        packages_first(b, "0.0.9", STALE_LOCK.replace("MESSAGE", WRONG_LOCK).concat("[ \"$$2\" = fetch ] && stop 'no network'\n"))?
+        let offline = run_upgrade(b.options)?
+        assert offline.lock_renewed && offline.no_baseline == "blood pkg fetch with Blood 0.0.9 failed: no network"
+        assert names(offline.failures.not_judged) == "check:whole" && names(offline.failures.new) == ""
+    }
+}
+
+test "packages: any other failed fetch renews nothing" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        packages_first(b, "0.0.9", "[ $$name = pkg ] && stop '$NEEDS_FETCH'")?
+        let report = run_upgrade(b.options)?
+        assert !report.lock_renewed && report.no_baseline.contains("failed: $NEEDS_FETCH")
+        assert calls(b, "0.0.9") == "pkg fetch\ncheck\n--json test\n"
+    }
+}
+
+/// Lets the package commands of the old compiler take these seconds on a clock that a test controls.
+layer Runner.SlowRenewal(fetch_s: u64, update_s: u64): Runner needs { Runner, std.sys.Clock.TestControl } {
+    fn run(request: Request) -> Ran {
+        let ran = Runner.run(request)
+        if !request.argv[0].ends_with("/0.0.9/blood") || request.argv[1] != "pkg" { return ran }
+        let takes = if request.argv[2] == "update" { update_s } else { fetch_s }
+        let late = takes > request.timeout_s
+        std.sys.Clock.TestControl.advance(std.time.seconds((if late { request.timeout_s } else { takes }).to_i64()))
+        if late { Ran { outcome: .TimedOut } } else { ran }
+    }
+}
+
+test "packages: renewing the lock file shares the time of the first fetch" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = stale_bench(t.path())?
+        b.options.timeout_s = 900
+        for (fetch_s, update_s, renewed, why) in [
+            (300u64, 300u64, true, ""),
+            (300u64, 400u64, true, "blood pkg fetch with Blood 0.0.9 timed out"),
+            (100u64, 850u64, false, "blood pkg fetch with Blood 0.0.9 failed: $WRONG_LOCK"),
+        ] {
+            provide { std.sys.Clock.Test, std.sys.Stdio.Null, Runner.SlowRenewal(fetch_s, update_s) } {
+                let start = std.sys.Clock.now()
+                let report = run_upgrade(b.options)?
+                assert (std.sys.Clock.now() - start) / NS_PER_SECOND == 900
+                assert report.lock_renewed == renewed && report.no_baseline == why
+            }
+        }
     }
 }

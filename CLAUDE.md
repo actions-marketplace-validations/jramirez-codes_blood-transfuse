@@ -37,6 +37,9 @@ Action only downloads its prebuilt binary and runs it.
    against the release's `SHA256SUMS.txt`. Refuse on a mismatch. Refuse unsafe archive members.
 3. Baseline with the old compiler: `blood pkg fetch`, `blood check`, `blood test`. If the fetch failed
    or a command stopped at loading packages, there is no baseline: later failures are "not judged".
+   If the fetch only failed on the ref pins in package.lock, the old compiler's `blood pkg update` and a second fetch
+   run first, in the baseline's copy only and within the time of the first fetch. They are not in `commands`;
+   `lock_renewed` in the report says it.
 4. With the new compiler, in this order: `blood pkg update`, `blood pkg fetch`,
    `blood rewrite --to NEW --from OLD --apply --allow-dirty`, `blood lint --fix`.
    Between the rewrite and `lint --fix`: check, add missing dependency entries, `blood pkg update`, again

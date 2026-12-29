@@ -56,6 +56,24 @@ test "baseline: a ref pin beyond its edge" {
     assert baseline_fetch_says(fetch, "failed: $BASELINE_PIN")
 }
 
+test "baseline: only a ref pin beyond its edge is a stale lock" {
+    let second = BASELINE_PIN.replace("`image`", "`csv`")
+    assert stale_lock(judge_exit(1, "", "pkg: $BASELINE_PIN\n"))
+    assert stale_lock(judge_exit(1, "", "pkg: $BASELINE_PIN\npkg: $second\n"))
+    for errors in [
+        "", "pkg: $BASELINE_RECEIPT", "pkg: $BASELINE_ARROW", "pkg: manifest missing: package.lock",
+        "pkg: $BASELINE_PIN\npkg: no network", "error: no network\npkg: $BASELINE_PIN", "note: $BASELINE_PIN",
+        "pkg: ${BASELINE_PIN.replace("the ref pin", "caps, the ref pin")}",
+        "pkg: ${BASELINE_PIN.replace("the ref pin (expected refs/tags/v0.0.25 for toolchain 0.0.25; ", "caps (")}",
+        "pkg: $BASELINE_PIN and more",
+    ] {
+        assert !stale_lock(judge_exit(1, "", errors))
+    }
+    assert !stale_lock(judge_exit(1, "pkg: $BASELINE_PIN\n", ""))
+    assert !stale_lock(judge_exit(0, "", "pkg: $BASELINE_PIN\n"))
+    assert !stale_lock(judge_ran(.TimedOut, "", "pkg: $BASELINE_PIN\n"))
+}
+
 test "baseline: all fine" {
     assert no_baseline("0.0.25", baseline_good(), baseline_good(), baseline_passing()) is .None
 }
