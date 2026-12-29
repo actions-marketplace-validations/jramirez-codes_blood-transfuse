@@ -1,0 +1,83 @@
+namespace transfuse
+
+/// Each command as its line and then its words in brackets, one command per output line, or the
+/// usage error.
+priv fn verify_shown(text: str) -> str {
+    let commands = try { parse_verify(text)? } catch {
+        UsageError { message } => return "error: $message"
+    }
+    let shown = ""
+    for command in commands {
+        shown.push("${command.line} =>")
+        for word in command.words {
+            shown.push(" [$word]")
+        }
+        shown.push("\n")
+    }
+    shown
+}
+
+priv fn verify_shell_message(c: str) -> str {
+    "error: --verify line 1: `$c` has a meaning in a shell, and no shell runs this. Put it in single quotes, or the command in a script"
+}
+
+test "verify: lines are trimmed and empty ones skipped" {
+    let text = "\r\n  python3\ttools/probe.py  \r\n\n \t \n\tmake   check\t\r\n"
+    assert verify_shown(text) == "python3\ttools/probe.py => [python3] [tools/probe.py]\nmake   check => [make] [check]\n"
+}
+
+test "verify: empty text gives no commands" {
+    assert verify_shown("") == ""
+    assert verify_shown("\n  \n") == ""
+}
+
+test "verify: quotes keep their text and are removed" {
+    assert verify_shown("a 'b c' \"d  e\"") == "a 'b c' \"d  e\" => [a] [b c] [d  e]\n"
+    assert verify_shown("x --name='a b'c") == "x --name='a b'c => [x] [--name=a bc]\n"
+    assert verify_shown("x '' \"\" y") == "x '' \"\" y => [x] [] [] [y]\n"
+    assert verify_shown("x '$$HOME | x'") == "x '$$HOME | x' => [x] [$$HOME | x]\n"
+    assert verify_shown("x 'a\"b' \"c'd\"") == "x 'a\"b' \"c'd\" => [x] [a\"b] [c'd]\n"
+    assert verify_shown("'my tool' run") == "'my tool' run => [my tool] [run]\n"
+}
+
+test "verify: UTF-8 words survive" {
+    assert verify_shown("écho é 'ü ñ'日\"本\"") == "écho é 'ü ñ'日\"本\" => [écho] [é] [ü ñ日本]\n"
+}
+
+test "verify: a build command" {
+    let commands = try { parse_verify("blood build myapp.main --opt 3 --lto thin -o target/myapp")? } catch {
+        UsageError { .. } => []
+    }
+    assert commands.len() == 1
+    assert commands[0].words.len() == 9
+}
+
+test "verify: an open quote" {
+    let expected = "error: --verify line 3: a quote is not closed"
+    assert verify_shown("a\n\nb 'c") == expected
+    assert verify_shown("a\n\nb \"c") == expected
+}
+
+test "verify: characters a shell reads are refused outside quotes" {
+    for c in ["|", "&", ";", "<", ">", "(", ")", "$$", "`", "\\", "*", "?", "[", "]", "{", "}", "!", "#", "~"] {
+        assert verify_shown("x a${c}b") == verify_shell_message(c)
+    }
+}
+
+test "verify: characters a shell reads are refused in double quotes" {
+    for c in ["$$", "`", "\\", "!"] {
+        assert verify_shown("x \"a${c}b\"") == verify_shell_message(c)
+    }
+}
+
+test "verify: the first word must name a program" {
+    assert verify_shown("\nA=1 blood check") == "error: --verify line 2: variables can't be set here. Put the command in a script"
+    assert verify_shown("'' x") == "error: --verify line 1: the program's name is empty"
+}
+
+test "verify: control characters are refused" {
+    let expected = "error: --verify line 1: it has a control character"
+    for text in ["x 'a\x01b'", "x\x7f", "x\ry", "x\r\r\n", "x\x0b"] {
+        assert verify_shown(text) == expected
+    }
+}
