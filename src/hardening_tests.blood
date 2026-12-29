@@ -362,3 +362,29 @@ test "out: old results stay when Git can't say if they are tracked" {
         assert std.sys.Fs.list(b.options.out)?.len() == 3
     }
 }
+
+test "engine: tests that are only skipped after a baseline timeout aren't clean" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.timeout_s = 1
+        on(b, "0.0.9", "test", "sleep 30")?
+        on(b, "0.0.10", "test", r#"echo '{"choices":[{"name":"app.one","refusal":"","observation":{"stop":"Skipped","detail":"no"}}],"exclusions":[],"refusals":[],"picked":1,"passed":0,"failed":0,"skipped":1,"refused":0,"omitted":0,"exit_code":0}'"#)?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert names(report.failures.not_judged) == "test:whole"
+    }
+}
+
+test "engine: lint that fixed something and left warnings did its job" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "lint", r#"echo '{"ok": false, "lint": {"schema_version":1,"count":2,"errors":0,"warnings":2,"advice":0,"findings":[{"rule":"r","fixable":true},{"rule":"s","fixable":false}]}, "sites": 1, "written": true, "remaining": 1, "unported": 1}'; exit 1"#)?
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean && report.lint_unapplied == 1
+        assert result(b, "pr_body.md")?.contains("left 1 automatic fix unapplied")
+    }
+}
