@@ -1,15 +1,310 @@
 namespace transfuse
 
+const RELEASES: str = "https://github.com/anomalyco/blood/releases"
+const SUMS_LIMIT: u64 = 1_048_576
+const ARCHIVE_LIMIT: u64 = 1_073_741_824
+const UNPACKED_LIMIT: u64 = 4_294_967_296
+const ENTRY_LIMIT: u64 = 100_000
+const CHUNK: u64 = 65_536
+
 /// The newest stable release of Blood. `work` is an existing folder to run in.
 pub fn latest_release(work: str) -> semver.Version needs { Runner } fails { EngineError } {
-    let _ = Runner.run(Request { argv: [], cwd: work.clone(), timeout_s: 1 })
-    fail EngineError { message: "todo" }
+    let latest = "$RELEASES/latest"
+    // No `-L`: the redirect itself names the release.
+    let extra: Vec<str> = ["-o", "/dev/null", "-w", "%{redirect_url}", latest.clone()]
+    let out = curl(work, move extra, latest)?
+    let url = std.text.from_utf8_lossy(out.view_of())
+    let .Some(version) = version_from_release_url(url) else {
+        let shown = cut(url, 200)
+        fail EngineError { message: "could not read the latest Blood release from \"$shown\"" }
+    }
+    version
 }
 
 /// The path of the `blood` program of `version`, at `<toolchains>/<version>/blood`. Downloads and
 /// checks the release if it isn't there yet.
 pub fn ensure_toolchain(toolchains: str, version: semver.Version) -> str needs { Runner, std.sys.Fs } fails { EngineError } {
-    let _ = Runner.run(Request { argv: [], cwd: toolchains.clone(), timeout_s: 1 })
-    let _ = std.sys.Fs.exists("$version") ?? false
-    fail EngineError { message: "todo" }
+    let home = std.path.join(toolchains, "$version")
+    let program = std.path.join(home, "blood")
+    if is_file(program) { return program }
+    let arch = machine()?
+    let file = "blood-$version-$arch.tar.gz"
+    make_dirs(toolchains)?
+    let staging = std.path.join(toolchains, ".new-$version")
+    remove(staging)?
+    make_dirs(staging)?
+    errdefer discard(staging)
+    let sums_path = std.path.join(staging, "SHA256SUMS.txt")
+    let archive_path = std.path.join(staging, "archive.tar.gz")
+    let base = "$RELEASES/download/v$version"
+    download(staging, "$base/SHA256SUMS.txt", sums_path)?
+    download(staging, "$base/$file", archive_path)?
+    let sums_bytes = read_bounded(sums_path, SUMS_LIMIT)?
+    let sums = std.text.from_utf8_lossy(sums_bytes.view_of())
+    let archive = read_bounded(archive_path, ARCHIVE_LIMIT)?
+    let .Some(expected) = checksum_for(sums, file) else {
+        fail EngineError { message: "SHA256SUMS.txt of Blood $version has no entry for $file" }
+    }
+    let got = std.text.to_hex(std.crypto.sha256(archive.view_of()).to_vec())
+    if got != expected {
+        fail EngineError { message: "the checksum of $file is wrong: expected $expected, got $got" }
+    }
+    let files = std.path.join(staging, "files")
+    unpack(archive.view_of(), files)?
+    if !is_file(std.path.join(files, "blood")) {
+        fail EngineError { message: "$file has no blood program" }
+    }
+    remove(home)?
+    try { std.sys.Fs.rename(files, home)? } catch {
+        std.sys.IoError { path, kind } => fail EngineError { message: "could not move $files to $home: $path: $kind" }
+    }
+    remove(staging)?
+    program
+}
+
+/// The hash `SHA256SUMS.txt` gives for exactly `file`, in lower case. `.None` when there is no
+/// line for it, or two lines disagree.
+pub fn checksum_for(sums: str, file: str) -> Option<str> {
+    let found: Option<str> = .None
+    for raw in sums.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.len() != 66 + file.len() || !line.ends_with(file) { continue }
+        // A space, then a second space or `*`.
+        if line.byte(64) != 32 || (line.byte(65) != 32 && line.byte(65) != 42) { continue }
+        let .Some(hash) = lower_hex(line, 64) else { continue }
+        if found is .Some(earlier) {
+            if earlier != hash { return .None }
+        }
+        found = .Some(move hash)
+    }
+    found
+}
+
+/// The first `len` bytes of `text` in lower case, if all of them are hex digits.
+priv fn lower_hex(text: str, len: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..len {
+        let c = text.byte(i)
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 102) {
+            out.push_byte(c)
+        } else if c >= 65 && c <= 70 {
+            out.push_byte(c + 32)
+        } else {
+            return .None
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// At most `max` bytes of `text`, cut between characters.
+priv fn cut(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[0..text.floor_char_boundary(max)].clone()
+}
+
+/// The name of this machine in a release's file names.
+priv fn machine() -> str fails { EngineError } {
+    if std.os.target() is .Linux {
+        if std.os.host_arch_raw() is .Some(arch) {
+            return match arch {
+                .X86_64 => "linux-x86_64",
+                .Aarch64 => "linux-arm64",
+            }
+        }
+    }
+    fail EngineError { message: "Blood has no compiler for this machine: only Linux on x86_64 and arm64 is supported" }
+}
+
+/// Runs curl over HTTPS only and gives what it wrote to stdout. `what` names the download.
+priv fn curl(cwd: str, move extra: Vec<str>, what: str) -> Vec<u8> needs { Runner } fails { EngineError } {
+    let argv: Vec<str> = [
+        "curl", "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-fsS",
+        "--retry", "2", "--connect-timeout", "30", "--max-time", "1200",
+    ]
+    for arg in move extra { argv.push(move arg) }
+    let ran = Runner.run(Request { argv: move argv, cwd: cwd.clone(), timeout_s: 1260 })
+    let why = match ran.outcome {
+        .Exited(code) => {
+            if code == 0 { return ran.stdout.clone() }
+            let stderr = std.text.from_utf8_lossy(ran.stderr.view_of())
+            let shown = cut(stderr.trim(), 500)
+            "curl exited with $code: $shown"
+        }
+        .Signalled(number) => "curl was stopped by signal $number",
+        .TimedOut => "timed out",
+        .CouldNotRun(reason) => reason.clone(),
+    }
+    fail EngineError { message: "could not download $what: $why" }
+}
+
+priv fn download(cwd: str, url: str, path: str) needs { Runner } fails { EngineError } {
+    let extra: Vec<str> = ["-L", "-o", path.clone(), url.clone()]
+    let _ = curl(cwd, move extra, url)?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { EngineError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { path: at, kind } => fail EngineError { message: "could not create $path: $at: $kind" }
+    }
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } fails { EngineError } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { path: at, kind } => fail EngineError { message: "could not remove $at: $kind" }
+    }
+}
+
+/// Removes what a failed download left. The first failure is the one to report.
+priv fn discard(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+priv fn read_bounded(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { EngineError } {
+    try { std.sys.Fs.read_regular_bounded_nofollow(path, max)? } catch {
+        std.sys.IoError { path: at, kind } => fail EngineError { message: "could not read $at: $kind" }
+    }
+}
+
+/// The tar stream inside a gzip archive that is held in memory, unpacked a piece at a time.
+priv struct Unzip {
+    decoder: std.compress.gzip.Decoder
+    reader: tar.Reader
+    taken: u64 = 0
+    /// The decoder may still hold output for the input it has taken.
+    draining: bool = false
+    ended: bool = false
+}
+
+/// Gives the tar reader more bytes. After the last ones it closes both, and does nothing more.
+priv fn feed(mut z: Unzip, archive: [u8]) fails { EngineError } {
+    if z.ended { return }
+    let out: Vec<u8> = []
+    try {
+        if z.draining {
+            let none: Vec<u8> = []
+            let (_, made) = z.decoder.push_bounded(none.view_of(), CHUNK, mut out)?
+            z.draining = made > 0
+        } else if z.taken < archive.len {
+            let end = std.num.min(z.taken + CHUNK, archive.len)
+            let _ = z.decoder.push_bounded(archive[z.taken..end], CHUNK, mut out)?
+            z.taken = end
+            z.draining = true
+        } else if z.decoder.finish_bounded(CHUNK, mut out)? == 0 {
+            if !z.decoder.is_finished() {
+                fail EngineError { message: "broken archive: the gzip stream is cut short" }
+            }
+            z.ended = true
+        }
+    } catch {
+        std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch
+        | std.compress.gzip.Error.OutputTooLarge => fail EngineError { message: "broken archive: not a complete gzip stream of an allowed size" }
+        _ => ?
+    }
+    z.reader.push(out.view_of())
+    if z.ended { z.reader.finish() }
+}
+
+priv fn next_step(mut z: Unzip, archive: [u8]) -> tar.Step fails { EngineError } {
+    while true {
+        let step = try { z.reader.next()? } catch {
+            e => fail EngineError { message: "unsafe or broken archive: $e" }
+        }
+        if !(step is .NeedMore) { return step }
+        if z.ended {
+            fail EngineError { message: "broken archive: the tar stream is cut short" }
+        }
+        feed(mut z, archive)?
+    }
+    fail EngineError { message: "broken archive" }
+}
+
+/// Why `path` must not be unpacked. The tar reader checks paths too; this doesn't rely on it.
+priv fn path_fault(path: str) -> Option<str> {
+    if path.is_empty() { return .Some("the path is empty") }
+    if path.starts_with("/") { return .Some("the path is absolute") }
+    for i in 0..path.len() {
+        if path.byte(i) == 0 { return .Some("the path has a NUL byte") }
+        if path.byte(i) == 92 { return .Some("the path has a backslash") }
+    }
+    for part in path.split("/") {
+        if part == ".." { return .Some("the path leaves the folder") }
+    }
+    .None
+}
+
+/// Unpacks a `.tar.gz` of plain files and folders into `dir`.
+priv fn unpack(archive: [u8], dir: str) needs { std.sys.Fs } fails { EngineError } {
+    make_dirs(dir)?
+    let z = Unzip {
+        decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: UNPACKED_LIMIT }),
+        reader: tar.Reader.with_options(tar.Options.extract()),
+    }
+    let entries: u64 = 0
+    while true {
+        match next_step(mut z, archive)? {
+            .Entry { header } => {
+                entries += 1
+                if entries > ENTRY_LIMIT {
+                    fail EngineError { message: "unsafe archive: more than $ENTRY_LIMIT entries" }
+                }
+                unpack_entry(mut z, archive, dir, header)?
+            }
+            .End => break,
+            .Data { .. } | .EntryEnd | .NeedMore => fail EngineError { message: "broken archive: entries out of order" },
+        }
+    }
+    // Whatever follows the end marker has to be checked too.
+    while !z.ended {
+        feed(mut z, archive)?
+        let _ = next_step(mut z, archive)?
+    }
+    try { z.reader.expect_end()? } catch {
+        e => fail EngineError { message: "unsafe or broken archive: $e" }
+    }
+}
+
+priv fn unpack_entry(mut z: Unzip, archive: [u8], dir: str, header: tar.Header) needs { std.sys.Fs } fails { EngineError } {
+    let name = header.path.clone()
+    if path_fault(name) is .Some(why) {
+        fail EngineError { message: "unsafe archive member \"$name\": $why" }
+    }
+    let target = std.path.join(dir, name)
+    match header.kind {
+        .Directory => {
+            make_dirs(target)?
+            skip_to_end(mut z, archive)?
+        }
+        .Regular => {
+            let parent = try { std.path.parent(target)? } catch { std.NotFound { .. } => dir.clone() }
+            make_dirs(parent)?
+            // No setuid or other special bits, whatever the archive says.
+            let mode: u32 = if header.mode & 73 != 0 { 493 } else { 420 }
+            try {
+                let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, mode)?
+                defer std.sys.Fs.close_quiet(move fd)
+                while true {
+                    match next_step(mut z, archive)? {
+                        .Data { at, len } => std.sys.Fs.write_all(fd, z.reader.buffer()[at..at + len])?,
+                        .EntryEnd => break,
+                        .Entry { .. } | .End | .NeedMore => fail EngineError { message: "broken archive: entries out of order" },
+                    }
+                }
+            } catch {
+                std.sys.IoError { path, kind } => fail EngineError { message: "could not write $path: $kind" }
+                _ => ?
+            }
+        }
+        .Symlink | .Hardlink => fail EngineError { message: "unsafe archive member \"$name\": links are not allowed" },
+    }
+}
+
+priv fn skip_to_end(mut z: Unzip, archive: [u8]) fails { EngineError } {
+    while true {
+        if next_step(mut z, archive)? is .EntryEnd { return }
+    }
 }
