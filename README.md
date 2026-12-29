@@ -104,7 +104,9 @@ An upgrade runs up to 9 `blood` commands, each with this limit. With a higher `t
 - `publish` only accepts a patch in the form that the engine writes, with one entry for each file and without copies or
   renames. A moved file is one deleted and one new file.
 - It refuses patches with a file name that isn't UTF-8 or has a backslash or a control character, with more than 10,000 files,
-  or with binary changes that unpack to more than 256 MiB, where the old and the new version of a file both count.
+  or with binary changes that declare more than 256 MiB unpacked, where the old and the new version of a file both count.
+- Each `git apply` in `publish` may use 2 GiB of memory for its data. A patch that needs more is refused. The limit is set with
+  `prlimit` from util-linux, which Ubuntu has; without it nothing is published.
 - In public repositories, GitHub switches off scheduled workflows after 60 days without activity. You can turn them on again
   under **Actions**.
 - It never merges, and never pushes to another branch.

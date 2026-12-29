@@ -5,6 +5,8 @@ pub const BOT_BRANCH: str = "blood-transfuse/upgrade"
 const BOT_NAME: str = "github-actions[bot]"
 const BOT_EMAIL: str = "41898282+github-actions[bot]@users.noreply.github.com"
 const GITHUB: str = "https://github.com/"
+/// For the data of one `git apply`, in bytes. The packs that Git maps for reading don't count.
+const MAX_GIT_MEMORY: u64 = 2_147_483_648
 
 /// What the job knows from GitHub, not from the results.
 struct Job {
@@ -63,9 +65,28 @@ priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { EngineEr
     try { std.sys.Fs.write(path, bytes.to_vec())? } catch { e => fail io_error("could not write", e) }
 }
 
+/// Runs `git apply` with at most `memory` bytes of data: a small patch can make Git hold a big file many
+/// times. Never runs it without that limit.
+priv fn git_apply(cwd: str, env: Option<Vec<str>>, memory: u64, words: Vec<str>) -> Vec<u8> needs { Runner } fails { EngineError } {
+    let argv: Vec<str> = ["prlimit", "--data=$memory", "git", "--no-optional-locks", "apply"]
+    argv.append_cloned(words)
+    let ran = Runner.run(Request { argv: move argv, cwd: cwd.clone(), env: env.clone(), timeout_s: GIT_TIMEOUT_S })
+    if ran.outcome == .Exited(0) { return ran.stdout.clone() }
+    let why = git_problem(ran)
+    if ran.outcome is .CouldNotRun(_) {
+        fail EngineError { message: "could not run git apply with a memory limit, which needs prlimit from util-linux: $why" }
+    }
+    let said = std.text.from_utf8_lossy(ran.stderr)
+    // Git's own words, and the system's.
+    if said.contains("ut of memory") || said.contains("annot allocate memory") {
+        fail results_refused("it needs too much memory, git apply may only use $memory bytes: $why")
+    }
+    fail EngineError { message: "git apply failed in $cwd: $why" }
+}
+
 /// Lets Git itself read the patch, in an index of its own, and checks every file it would change.
 /// The checkout stays as it is. Returns the names of those files.
-priv fn inspect_patch(checkout: Checkout, env: Vec<str>, work: str, patch: str) -> Vec<str> needs { Runner } fails { EngineError } {
+priv fn inspect_patch(checkout: Checkout, env: Vec<str>, work: str, patch: str, memory: u64) -> Vec<str> needs { Runner } fails { EngineError } {
     let own = env.clone()
     own.push("GIT_INDEX_FILE=${std.path.join(work, "index")}")
     let own: Option<Vec<str>> = .Some(move own)
@@ -74,8 +95,8 @@ priv fn inspect_patch(checkout: Checkout, env: Vec<str>, work: str, patch: str) 
     let _ = git(root, own, ["read-tree", "HEAD"])?
     let _ = git(root, own, ["add", "--all"])?
     let start = git_word(root, own, ["write-tree"])?
-    check_entries(git(root, own, ["apply", "--numstat", "-z", "--", patch.clone()])?)?
-    let _ = git(root, own, ["apply", "--cached", "--whitespace=nowarn", "--", patch.clone()])?
+    check_entries(git_apply(root, own, memory, ["--numstat", "-z", "--", patch.clone()])?)?
+    let _ = git_apply(root, own, memory, ["--cached", "--whitespace=nowarn", "--", patch.clone()])?
     check_changes(changed_files(root, own, start)?, checkout.prefix)?
 }
 
@@ -88,11 +109,11 @@ priv fn changed_files(root: str, env: Option<Vec<str>>, tree: str) -> str needs 
 }
 
 /// Applies the checked patch to the checkout and returns the tree to commit.
-priv fn apply_checked(checkout: Checkout, env: Vec<str>, work: str, patch: str, names: Vec<str>) -> str needs { Runner, std.sys.Fs } fails { EngineError } {
+priv fn apply_checked(checkout: Checkout, env: Vec<str>, work: str, patch: str, names: Vec<str>, memory: u64) -> str needs { Runner, std.sys.Fs } fails { EngineError } {
     let root = checkout.root.clone()
     let own: Option<Vec<str>> = .Some(env.clone())
     // Not `--index`: that fails for files whose line ends Git normalises.
-    let _ = git(root, own, ["apply", "--whitespace=nowarn", "--", patch.clone()])?
+    let _ = git_apply(root, own, memory, ["--whitespace=nowarn", "--", patch.clone()])?
     let list = std.path.join(work, "names")
     let text = std.text.join(names, "\0")
     write_file(list, text)?
@@ -158,7 +179,7 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
     let own: Option<Vec<str>> = .Some(env.clone())
     let patch = std.path.join(work, "changes.patch")
     write_file(patch, results.patch)?
-    let names = inspect_patch(checkout, env, work, patch)?
+    let names = inspect_patch(checkout, env, work, patch, MAX_GIT_MEMORY)?
 
     let home = std.path.join(work, "gh")
     make_dir(home)?
@@ -195,7 +216,7 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
         last = b.commits.get_cloned(0)
     }
 
-    let tree = apply_checked(checkout, env, work, patch, names)?
+    let tree = apply_checked(checkout, env, work, patch, names, MAX_GIT_MEMORY)?
     let same = if last is .Some(c) { c.tree == tree && c.parents == [head.clone()] } else { false }
     if plan is .Update(pull) {
         if find_marker(pull.body) is .Some(marker) {
@@ -220,8 +241,10 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
         let news = !same || stale
         if !news { return "Pull request #${pull.number} is up to date already." }
         let to_draft = needs_work && !pull.draft
+        // An earlier run wrote the text for this result, and GitHub refused the draft.
+        let waiting = if known is .Some(marker) { same && marker.status == status && marker.commit == "unfinished" } else { false }
         // An old marker could fit the next result again, and none counts as no news.
-        if to_draft || (!same && known.is_none()) { write_pull(github, pull.number, title, unfinished)? }
+        if (to_draft && !waiting) || (!same && known.is_none()) { write_pull(github, pull.number, title, unfinished)? }
         // Before the push, so that nobody merges the new commit as a ready one.
         let drafted: Drafted = if to_draft { make_draft(github, pull.number)? } else { .Done }
         if !same { push_bot_branch(checkout, env, job, new, old)? }
@@ -230,7 +253,8 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
             mark_ready(github, pull.number)?
         }
         if drafted is .Refused(why) {
-            return "Updated pull request #${pull.number}. It needs work, but it is not a draft, and the next run tries that again: $why"
+            let did = if waiting { "Left pull request #${pull.number} as it was." } else { "Updated pull request #${pull.number}." }
+            return "$did It needs work, but it is not a draft, and the next run tries that again: $why"
         }
         write_pull(github, pull.number, title, done)?
         return "Updated pull request #${pull.number}. ${state_line(needs_work, drafted == .Done)}"

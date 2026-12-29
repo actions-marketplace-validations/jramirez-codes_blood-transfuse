@@ -8,6 +8,10 @@ layer Runner.FakeGithub(move dir: str): Runner needs { Runner, std.sys.Fs } {
     fn run(request: Request) -> Ran {
         let words = std.text.join(request.argv, " ")
         let is_gh = request.argv.get_cloned(0) == .Some("gh")
+        // Git may only read a patch with the memory limit.
+        if request.argv.contains("apply") && !words.starts_with("prlimit --data=2147483648 git ") {
+            return Ran { outcome: .CouldNotRun("git apply without the memory limit") }
+        }
         if !is_gh && !request.argv.contains("push") { return Runner.run(request) }
         note_call(dir, words)
         let part = std.sys.Fs.read_text("$dir/fail") ?? ""
@@ -506,10 +510,29 @@ test "publish: when a pull request can't become a draft" {
         assert writes(b) == "text draft" && bot_commit(b) == first
         // An answer that may mean that there are no drafts: it goes on, and tries again each time.
         std.sys.write_text("${b.dir}/fail_says", "API call failed: GraphQL: Not this time (convertPullRequestToDraft)")?
-        for wrote in ["text draft push", "text draft"] {
-            assert publish(b)?.starts_with("Updated pull request #7. It needs work, but it is not a draft, and the next run tries that again: ")
-            assert writes(b) == wrote && !newest(b)?.draft
+        let rest = "It needs work, but it is not a draft, and the next run tries that again: "
+        assert publish(b)?.starts_with("Updated pull request #7. $rest")
+        assert writes(b) == "text draft push" && !newest(b)?.draft
+        // Without news, title and text stay as people left them.
+        let mine = Pull { title: "Mine", body: "My words\n${newest(b)?.body}", head: bot_commit(b), ..newest(b)? }
+        change_newest(b, mine)
+        for _ in 0..2 {
+            assert publish(b)?.starts_with("Left pull request #7 as it was. $rest")
+            assert writes(b) == "draft" && newest(b)? == mine
         }
+        // Another status, other versions or another commit are news.
+        for (part, other, wrote) in [
+            ("status=needs_work ", "status=clean ", "text draft"), ("from=0.0.9 ", "from=0.0.8 ", "text draft push"),
+        ] {
+            change_newest(b, Pull { body: mine.body.replace(part, other), ..mine.clone() })
+            assert publish(b)?.starts_with("Updated pull request #7. $rest")
+            assert writes(b) == wrote && newest(b)?.title == TITLE
+        }
+        change_newest(b, Pull { title: "Mine", ..newest(b)? })
+        move_main(b, "two")?
+        upgraded(b)?
+        assert publish(b)?.starts_with("Updated pull request #7. $rest")
+        assert writes(b) == "text draft push" && newest(b)?.title == TITLE
         std.sys.Fs.remove("${b.dir}/fail")?
         assert publish(b)? == "Updated pull request #7. It needs work, so it is a draft."
         assert newest(b)?.draft
@@ -652,7 +675,7 @@ test "publish: refuses hostile patches before it calls GitHub" {
         commit_all(b)
         upgraded(b)?
         let good = result(b, "changes.patch")?
-        let new_file = "new file mode 100644\n--- /dev/null\n+++ b/NAME\n@@ -0,0 +1 @@\n+x\n"
+        let new_file = "new file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/NAME\n@@ -0,0 +1 @@\n+x\n"
         for (name, why) in [
             (".github/workflows/x.yml", "outside the project"), ("app/.github/x", ".git or .github"), ("app/.GIT/config", ""),
             ("../escaped", ""), ("app/../../escaped", ""), ("/etc/x", ""), ("other", "outside the project"), ("link/x", ""), (".gitmodules", "outside the project"),
@@ -664,14 +687,14 @@ test "publish: refuses hostile patches before it calls GitHub" {
             assert !std.sys.Fs.exists("${b.dir}/escaped")?
         }
         for (mode, why) in [("120000", "symbolic link"), ("160000", "")] {
-            let bad = "${good}diff --git a/app/x b/app/x\nnew file mode $mode\n--- /dev/null\n+++ b/app/x\n@@ -0,0 +1 @@\n+x\n"
+            let bad = "${good}diff --git a/app/x b/app/x\nnew file mode $mode\nindex 0..1\n--- /dev/null\n+++ b/app/x\n@@ -0,0 +1 @@\n+x\n"
             std.sys.write_text("${b.options.out}/changes.patch", bad)?
             let said = publish_from(b, "app")?
             assert said.starts_with("engine: ") && said.contains(why)
         }
         std.sys.write_text("${b.options.out}/changes.patch", "not a patch\n")?
         assert publish_from(b, "app")? == "engine: the patch is refused: line 1 is not in the form that the engine writes"
-        std.sys.write_text("${b.options.out}/changes.patch", "${good}diff --git a/app/x b/app/x\nnew file mode 100644\nGIT binary patch\nliteral 999999999\nabc\n\nliteral 0\nHcmV?d00001\n\n")?
+        std.sys.write_text("${b.options.out}/changes.patch", "${good}diff --git a/app/x b/app/x\nnew file mode 100644\nindex 0..1\nGIT binary patch\nliteral 999999999\nabc\n\nliteral 0\nHcmV?d00001\n\n")?
         assert publish_from(b, "app")?.contains("unpack to more than")
         // Each of these would make Git hold the whole file once more.
         let copy = "diff --git a/app/app.blood b/app/c\nsimilarity index 100%\ncopy from app/app.blood\ncopy to app/c\n"
@@ -679,7 +702,7 @@ test "publish: refuses hostile patches before it calls GitHub" {
         let quoted = "diff --git \"a/app/\\141pp.blood\" \"b/app/\\141pp.blood\"\nold mode 100755\nnew mode 100644\n"
         for (more, why) in [
             (copy.clone(), "is not in the form"), (copy.replace("copy", "rename"), "is not in the form"),
-            ("diff --git a/app/app.blood b/app/c\n--- a/app/app.blood\n+++ b/app/c\n@@ -1 +1 @@\n-namespace app\n+x\n", "is not in the form"),
+            ("diff --git a/app/app.blood b/app/c\nindex 1..2\n--- a/app/app.blood\n+++ b/app/c\n@@ -1 +1 @@\n-namespace app\n+x\n", "is not in the form"),
             ("diff --git a/app/app.blood b/app/c\nold mode 100644\nnew mode 100755\n", "is not in the form"),
             ("$mode$mode", "app/app.blood is in it more than once"), ("$mode$quoted", "app/app.blood is in it more than once"),
         ] {
@@ -725,6 +748,50 @@ printf '++ b/x\nGIT binary patch\n@@ -1 +1 @@\nkeep\nstill no line end' > header
     }
 }
 
+/// A machine without prlimit.
+layer Runner.NoPrlimit: Runner needs { Runner } {
+    fn run(request: Request) -> Ran {
+        if request.argv.get_cloned(0) == .Some("prlimit") { return Ran { outcome: .CouldNotRun("prlimit: not found") } }
+        Runner.run(request)
+    }
+}
+
+test "publish: Git gets only so much memory for a patch" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        std.sys.Fs.write("${b.repo}/big.bin", Vec.filled<u8>(8_000_000, 0))?
+        commit_all(b)
+        let checkout = Checkout { root: b.repo.clone(), prefix: "" }
+        let id = bench_git(b.repo, ["rev-parse", "HEAD:big.bin"]).trim().clone()
+        let small: u64 = 67_108_864
+        // Each new file says that it is empty, but has the id of the big one, and Git takes that instead.
+        let bad = ""
+        for i in 0..20 {
+            bad.push("diff --git a/n$i b/n$i\nnew file mode 100644\nindex ${std.text.repeat("0", 40)}..$id\nGIT binary patch\n$SIZE_NONE$SIZE_NONE")
+        }
+        check_patch_size(bad)?
+        let honest = "diff --git a/app.blood b/app.blood\nindex 1..2 100644\n--- a/app.blood\n+++ b/app.blood\n@@ -1 +1 @@\n-namespace app\n+namespace new\n"
+        let patch = "${b.dir}/patch"
+        let too_much = "the patch is refused: it needs too much memory, git apply may only use 67108864 bytes: "
+        for (text, why) in [(bad.clone(), too_much), (honest, "")] {
+            std.sys.write_text(patch, text)?
+            let read = try { std.text.join(inspect_patch(checkout, publish_env(), b.dir, patch, small)?, " ") } catch { EngineError { message } => message }
+            assert if why == "" { read == "app.blood" } else { read.starts_with(why) }
+            let applied = try { let _ = apply_checked(checkout, publish_env(), b.dir, patch, ["app.blood"], small)?; "" } catch { EngineError { message } => message }
+            assert applied.starts_with(why) && (why != "" || applied == "")
+        }
+        provide { Runner.NoPrlimit } {
+            let read = try { let _ = inspect_patch(checkout, publish_env(), b.dir, patch, small)?; "" } catch { EngineError { message } => message }
+            let applied = try { let _ = apply_checked(checkout, publish_env(), b.dir, patch, ["app.blood"], small)?; "" } catch { EngineError { message } => message }
+            for said in [read.clone(), applied.clone()] {
+                assert said == "could not run git apply with a memory limit, which needs prlimit from util-linux: it could not run: prlimit: not found"
+            }
+        }
+    }
+}
+
 test "publish: a patch can't write commands for the runner into the log" {
     provide { PublishTest } {
         let t = std.r#test.TempDir.with_prefix("publish")?
@@ -733,7 +800,7 @@ test "publish: a patch can't write commands for the runner into the log" {
         upgraded(b)?
         for start in ["\\n", "\\r", "\\r\\n"] {
             let name = "x$start::error::pwned ##[error]pwned"
-            let bad = "diff --git \"a/$name\" \"b/$name\"\n--- \"a/$name\"\n+++ \"b/$name\"\n@@ -1 +1 @@\n-a\n+b\n"
+            let bad = "diff --git \"a/$name\" \"b/$name\"\nindex 1..2\n--- \"a/$name\"\n+++ \"b/$name\"\n@@ -1 +1 @@\n-a\n+b\n"
             std.sys.write_text("${b.options.out}/changes.patch", bad)?
             let said = publish(b)?
             assert said.starts_with("engine: git apply failed") && said.contains("::error::pwned")
@@ -752,7 +819,7 @@ test "publish: what gets committed is checked again" {
         // `git add` takes a folder for all that is in it.
         for (name, listed, why) in [("app/x", "app", "app/x changed too when it was applied"), (".github/x", ".github/x", "is in .git or .github")] {
             std.sys.write_text(patch, "diff --git a/$name b/$name\nnew file mode 100644\n--- /dev/null\n+++ b/$name\n@@ -0,0 +1 @@\n+x\n")?
-            let said = try { apply_checked(checkout, publish_env(), b.dir, patch, ["$listed"])? } catch {
+            let said = try { apply_checked(checkout, publish_env(), b.dir, patch, ["$listed"], MAX_GIT_MEMORY)? } catch {
                 EngineError { message } => message
             }
             assert said.starts_with("the patch is refused: ") && said.contains(why)
