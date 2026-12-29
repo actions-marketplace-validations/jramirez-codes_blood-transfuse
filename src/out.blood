@@ -1,0 +1,115 @@
+namespace transfuse
+
+/// The files a run writes to its `--out` folder. The report is last: it marks the others as
+/// this program's own, so it's written last and removed last.
+const OUT_FILES: [str; 3] = ["changes.patch", "pr_body.md", "report.json"]
+
+const MAX_OLD_REPORT: u64 = 268_435_456
+
+/// What is at `path` itself, without following a link. `.None` when there is nothing.
+priv fn entry_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { EngineError } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail io_error("could not look at", e),
+    }
+}
+
+/// The real path of the absolute path `given`, which may not exist yet. Links are followed, but not
+/// one that is in the repository at `root`: the project could have committed it to point anywhere.
+pub fn find_out(given: str, root: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    let at = "/"
+    for part in given.split("/") {
+        if part == "" { continue }
+        let next = std.path.join(at, part)
+        if entry_kind(next)? == .Some(.Symlink) {
+            if root != "" && (at == root || at.starts_with("$root/")) {
+                fail EngineError { message: "$next is a link inside the repository, so nothing is written through it. Pass another --out" }
+            }
+            next = try { std.sys.Fs.resolve(next)? } catch { e => fail io_error("could not follow", e) }
+        }
+        at = move next
+    }
+    at
+}
+
+priv fn is_own_report(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_OLD_REPORT)?
+        let value = std.json.Value.parse_bytes(bytes.view_of())?
+        let .Some(tool) = value.get_view("tool") else { return false }
+        tool.as_str() == .Some("blood-transfuse")
+    } catch {
+        std.sys.IoError { .. } => false
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Removes the results of an earlier run, so that they can't be taken for this one's. Refuses
+/// when a file there isn't certainly this program's own.
+pub fn clear_out(out: str) needs { Runner, std.sys.Fs } fails { EngineError } {
+    let found: Vec<str> = []
+    let own = false
+    for name in OUT_FILES {
+        let path = std.path.join(out, name)
+        let kind = entry_kind(path)?
+        if kind.is_none() { continue }
+        own = name == "report.json" && kind == .Some(.File) && is_own_report(path)
+        if kind != .Some(.File) { fail not_own(path) }
+        found.push(move path)
+    }
+    if found.is_empty() { return }
+    if !own { fail not_own(found[0]) }
+    let argv: Vec<str> = ["git", "ls-files", "-z", "--"]
+    for name in OUT_FILES { argv.push("$name") }
+    let tracked = Runner.run(Request { argv: move argv, cwd: out.clone(), timeout_s: 60 })
+    if tracked.outcome != .Exited(0) && in_repository(out)? {
+        fail EngineError { message: "could not find out if Git tracks the results of an earlier run in $out: ${git_problem(tracked)}" }
+    }
+    if !tracked.stdout.is_empty() {
+        fail EngineError { message: "Git tracks results of an earlier run in $out. Remove them from the repository or pass another --out" }
+    }
+    for path in found {
+        try { std.sys.Fs.remove(path)? } catch { e => fail io_error("could not remove", e) }
+    }
+}
+
+/// Whether `path` or a folder above it has Git data, readable or not.
+priv fn in_repository(path: str) -> bool needs { std.sys.Fs } fails { EngineError } {
+    let at = path.clone()
+    while true {
+        if entry_kind(std.path.join(at, ".git"))?.is_some() { return true }
+        if at == "/" { return false }
+        at = std.path.parent(at) ?? "/"
+    }
+    false
+}
+
+priv fn not_own(path: str) -> EngineError {
+    EngineError { message: "$path is in the way, and it may not be from an earlier run of this program. Move it or pass another --out" }
+}
+
+/// Writes a file that must not exist yet.
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { EngineError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // From here on the file is this run's own.
+        errdefer { std.sys.Fs.remove(path) ?? () }
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail EngineError { message: "$path appeared during the run, so it was not replaced" }
+        e => fail io_error("could not write", e)
+    }
+}
+
+/// Writes the three files, or none of them. A file that appeared since `clear_out` stays as it is.
+pub fn write_results(out: str, patch: [u8], report: Report) needs { std.sys.Fs } fails { EngineError } {
+    make_dir(out)?
+    let changes = std.path.join(out, "changes.patch")
+    let body = std.path.join(out, "pr_body.md")
+    write_new(changes, patch)?
+    errdefer { std.sys.Fs.remove(changes) ?? () }
+    write_new(body, pr_body(report))?
+    errdefer { std.sys.Fs.remove(body) ?? () }
+    write_new(std.path.join(out, "report.json"), report_json(report))?
+}

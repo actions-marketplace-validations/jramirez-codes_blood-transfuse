@@ -1,0 +1,160 @@
+namespace transfuse
+
+const GIT_TIMEOUT_S: u64 = 600
+
+/// The user's Git checkout. It is only ever read.
+pub struct Checkout {
+    pub root: str
+    /// The project's folder in the repository without slashes at its ends, "" for the root.
+    pub prefix: str
+}
+
+/// A program's own words about why it failed, on one line.
+pub fn git_problem(ran: Ran) -> str {
+    match ran.outcome {
+        .Exited(code) => {
+            let said = std.text.from_utf8_lossy(ran.stderr)
+            let line = shorten(said.trim(), 600)
+            if line == "" { "it exited with $code" } else { line }
+        }
+        .Signalled(number) => "it was stopped by signal $number",
+        .TimedOut => "it timed out",
+        .CouldNotRun(why) => "it could not run: $why",
+    }
+}
+
+/// Without `env` it's the user's own Git setup.
+priv fn run_git(cwd: str, env: Option<Vec<str>>, words: Vec<str>) -> Ran needs { Runner } {
+    // Else `git status` may rewrite the index of the user's checkout.
+    let argv: Vec<str> = ["git", "--no-optional-locks"]
+    argv.append_cloned(words)
+    Runner.run(Request { argv: move argv, cwd: cwd.clone(), env: env.clone(), timeout_s: GIT_TIMEOUT_S })
+}
+
+/// Runs Git and returns the exact bytes it printed.
+priv fn git(cwd: str, env: Option<Vec<str>>, words: Vec<str>) -> Vec<u8> needs { Runner } fails { EngineError } {
+    let ran = run_git(cwd, env, words)
+    if ran.outcome != .Exited(0) {
+        let name = words.get_cloned(0) ?? ""
+        fail EngineError { message: "git $name failed in $cwd: ${git_problem(ran)}" }
+    }
+    ran.stdout.clone()
+}
+
+priv fn git_line(cwd: str, words: Vec<str>) -> str needs { Runner } fails { EngineError } {
+    let text = std.text.from_utf8_lossy(git(cwd, .None, words)?)
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    text[..end].clone()
+}
+
+pub fn find_checkout(project: str) -> Checkout needs { Runner } fails { EngineError } {
+    let root = git_line(project, ["rev-parse", "--show-toplevel"])?
+    let prefix = git_line(project, ["rev-parse", "--show-prefix"])?
+    let end = if prefix.ends_with("/") { prefix.len() - 1 } else { prefix.len() }
+    Checkout { root: move root, prefix: prefix[..end].clone() }
+}
+
+/// Refuses uncommitted changes: they would silently be missing from the upgrade.
+pub fn refuse_dirty(checkout: Checkout) needs { Runner } fails { EngineError } {
+    let status = std.text.from_utf8_lossy(git(checkout.root, .None, ["status", "--porcelain", "--untracked-files=all", "--", ":/"])?)
+    if status.trim() == "" { return }
+    fail EngineError {
+        message: "${checkout.root} has uncommitted changes. Commit or stash them first:\n${shorten(status, 1000)}",
+    }
+}
+
+/// The commit to upgrade, in a repository of its own that no `blood` command runs in. What the
+/// project's code does to the Git data of its copy can't change what the patch is compared with.
+pub struct Base {
+    dir: str
+    commit: str
+    env: Vec<str>
+}
+
+/// Clones only the current commit, without its files.
+priv fn clone_commit(from: str, to: str, env: Option<Vec<str>>) needs { Runner } fails { EngineError } {
+    let _ = git(from, env, [
+        "clone", "--quiet", "--template=", "--no-local", "--no-checkout", "--no-tags", "--origin", "origin", "--depth=1",
+        "--", from.clone(), to.clone(),
+    ])?
+}
+
+/// Copies the current commit to the new folder `dir`. `env` is for Git on this copy and later ones.
+pub fn take_base(checkout: Checkout, dir: str, move env: Vec<str>) -> Base needs { Runner } fails { EngineError } {
+    clone_commit(checkout.root, dir, .None)?
+    let commit = std.text.from_utf8_lossy(git(dir, .Some(env.clone()), ["rev-parse", "--verify", "HEAD^{commit}"])?)
+    Base { dir: dir.clone(), commit: commit.trim().clone(), env: move env }
+}
+
+/// Writes the files of the commit to the new folder `copy`, a repository without remotes.
+pub fn copy_base(base: Base, copy: str) needs { Runner } fails { EngineError } {
+    let env: Option<Vec<str>> = .Some(base.env.clone())
+    clone_commit(base.dir, copy, env)?
+    let _ = git(copy, env, ["remote", "remove", "origin"])?
+    let _ = git(copy, env, ["reset", "--quiet", "--hard", base.commit.clone()])?
+}
+
+/// For Git on the files in `copy` with the data of `base`. Git's own data in `copy` isn't used at all.
+priv fn work_env(base: Base, copy: str) -> Option<Vec<str>> {
+    let env = base.env.clone()
+    env.push("GIT_DIR=${std.path.join(base.dir, ".git")}")
+    env.push("GIT_WORK_TREE=$copy")
+    .Some(move env)
+}
+
+/// The Git tree of the files in the untouched `copy`. It can differ from the commit's: Git stores
+/// a file anew when `.gitattributes` asks for other line ends than the commit has.
+pub fn read_start(base: Base, copy: str) -> str needs { Runner } fails { EngineError } {
+    let env = work_env(base, copy)
+    let _ = git(copy, env, ["read-tree", base.commit.clone()])?
+    let _ = git(copy, env, ["add", "--all", "--", ":/"])?
+    let tree = std.text.from_utf8_lossy(git(copy, env, ["write-tree"])?)
+    tree.trim().clone()
+}
+
+pub struct Changes {
+    /// Applies with `git apply` from the root of the repository.
+    pub patch: Vec<u8> = []
+    /// What changed too but isn't in the patch.
+    pub left_out: Vec<ManualWork> = []
+}
+
+/// What differs between the tree `start` and the files in `copy`. `prefix` is the project's folder.
+pub fn read_changes(base: Base, start: str, copy: str, prefix: str) -> Changes needs { Runner } fails { EngineError } {
+    let env = work_env(base, copy)
+    let left_out: Vec<ManualWork> = []
+    let _ = git(copy, env, ["read-tree", start.clone()])?
+    let added = run_git(copy, env, ["-c", "advice.addEmbeddedRepo=false", "add", "--all", "--ignore-errors", "--", ":/"])
+    if added.outcome == .Exited(1) {
+        // Git took everything else.
+        left_out.push(ManualWork { message: "Git could not read some changed files, so they are not in the patch: ${git_problem(added)}" })
+    } else if added.outcome != .Exited(0) {
+        fail EngineError { message: "git add failed: ${git_problem(added)}" }
+    }
+
+    let words: Vec<str> = [
+        "diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=a/", "--dst-prefix=b/", start.clone(), "--",
+        if prefix == "" { ":/" } else { ":(top,literal)$prefix" },
+    ]
+    // For each file `:OLD_MODE NEW_MODE ...` and its name.
+    let raw = std.text.from_utf8_lossy(git(copy, env, ["diff", "--cached", "--raw", "-z", "--no-renames", start.clone(), "--", ":/"])?)
+    let fields = raw.split("\0")
+    for i in 0..fields.len() / 2 {
+        let modes = fields[2 * i].split(" ")
+        let name = fields[2 * i + 1].clone()
+        if prefix != "" && name != prefix && !name.starts_with("$prefix/") {
+            left_out.push(ManualWork {
+                path: move name,
+                message: "changed too, but it is outside the project, so it is not in the patch",
+            })
+        } else if modes.get_cloned(1) == .Some("160000") {
+            words.push(":(top,exclude,literal)$name")
+            left_out.push(ManualWork {
+                path: move name,
+                message: "is a Git repository of its own, so its files are not in the patch",
+            })
+        }
+    }
+    Changes { patch: git(copy, env, words)?, left_out: move left_out }
+}

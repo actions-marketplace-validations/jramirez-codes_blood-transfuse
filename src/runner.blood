@@ -1,0 +1,53 @@
+namespace transfuse
+
+/// A program to run from an argument list, never through a shell.
+pub struct Request {
+    pub argv: Vec<str>
+    pub cwd: str
+    /// The whole environment as `KEY=VALUE`, or `.None` to inherit this process's.
+    pub env: Option<Vec<str>> = .None
+    pub timeout_s: u64
+}
+
+/// Runs programs. Never fails: a program that could not run is a result too.
+pub service Runner {
+    fn run(request: Request) -> Ran;
+}
+
+const NS_PER_SECOND: u64 = 1_000_000_000
+
+/// Real processes. Each leads its own process group, and a timeout kills all of the group.
+pub layer Runner.Live: Runner needs { std.sys.Process } {
+    fn run(request: Request) -> Ran {
+        let cmd = std.sys.argv_command(request.argv)
+        cmd.stdout = .Capture
+        cmd.cwd = request.cwd.clone()
+        cmd.env = request.env.clone()
+        cmd.timeout_ns = request.timeout_s * NS_PER_SECOND
+        let cmds: Vec<std.sys.Command> = []
+        cmds.push(move cmd)
+        let results = try { std.sys.run_capture_batch(cmds, 1)? } catch {
+            std.sys.IoError { path, kind } => return Ran { outcome: .CouldNotRun("$path: $kind") }
+        }
+        let .Some(r) = results.get_view(0) else {
+            return Ran { outcome: .CouldNotRun("no result") }
+        }
+        Ran {
+            outcome: outcome_of(r),
+            stdout: r.stdout.clone(),
+            stderr: r.stderr.clone(),
+            duration_ms: r.elapsed_ms,
+        }
+    }
+}
+
+priv fn outcome_of(r: std.sys.BytesOutput) -> Outcome {
+    if r.spawn is .Some(e) { return .CouldNotRun("$e") }
+    if r.timed_out { return .TimedOut }
+    if r.truncated { return .CouldNotRun("stopped: it wrote too much output") }
+    match r.status {
+        .Code(code) => .Exited(code.to_u64()),
+        .Signal(number) => .Signalled(number.to_u64()),
+        .Unknown => .CouldNotRun("unknown exit status"),
+    }
+}
