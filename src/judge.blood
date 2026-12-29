@@ -6,6 +6,9 @@ const JUDGE_DETAIL_BYTES: u64 = 4000
 /// The most items `manual_work` returns.
 const JUDGE_MANUAL_ITEMS: u64 = 500
 
+/// What a refusal says when a tool `blood` needs, such as Clang, is not there.
+const JUDGE_NOT_STARTED: str = "rejected emit: could not start "
+
 @derive(std.Json)
 priv struct JudgeObservation {
     stop: str
@@ -30,6 +33,8 @@ priv struct JudgeRefusal {
 priv struct JudgeReport {
     choices: Vec<JudgeChoice>
     refusals: Vec<JudgeRefusal>
+    /// Tests skipped without being picked, which `skipped` counts too.
+    exclusions: Vec<JudgeRefusal>
     picked: u64
     passed: u64
     failed: u64
@@ -44,6 +49,7 @@ priv enum JudgeState {
     Passed
     Failed
     Unknown
+    Skipped
 }
 
 /// What a whole run says about the project.
@@ -66,10 +72,11 @@ priv struct JudgeKey {
     at: u64
 }
 
-/// The tests of one run, in its order, and their names sorted.
+/// The tests of one run, in its order, their names sorted and the sorted names it excluded.
 priv struct JudgeRun {
     cases: Vec<JudgeCase>
     index: Vec<JudgeKey>
+    excluded: Vec<JudgeKey>
 }
 
 /// Why the single tests of a run can't be told apart.
@@ -80,6 +87,16 @@ priv struct JudgeUnreadable {
 /// Compares two runs of a `blood` command by their whole result. `note` says why, or is "".
 pub fn compare_whole(command: str, before: Ran, after: Ran, note: str) -> Comparison {
     let failures = Failures {}
+    let said = note.clone()
+    if command == "test" && has_no_tests(after) && !has_no_tests(before) {
+        let detail = if judge_had_tests(before) {
+            "the new compiler found no tests although the old one did"
+        } else {
+            "the new compiler found no tests, and it is unknown whether there were any before"
+        }
+        failures.not_judged.push(judge_failure(command, .None, detail))
+        return Comparison { command: command.clone(), method: .WholeCommand, note: said, failures }
+    }
     let old = judge_verdict(command, before)
     match judge_verdict(command, after) {
         .Good => {
@@ -90,26 +107,35 @@ pub fn compare_whole(command: str, before: Ran, after: Ran, note: str) -> Compar
         .Bad => {
             match old {
                 .Good => failures.new.push(judge_failure(command, .None, judge_output(command, after))),
-                .Bad => failures.already_failing.push(judge_failure(command, .None, judge_output(command, after))),
+                .Bad => {
+                    if command == "test" {
+                        let detail = "it failed with both compilers and the single tests could not be compared:\n${judge_output(command, after)}"
+                        failures.not_judged.push(judge_failure(command, .None, detail))
+                    } else {
+                        failures.already_failing.push(judge_failure(command, .None, judge_output(command, after)))
+                        if said == "" {
+                            said = "it failed with both compilers, so new problems in it may be hidden"
+                        }
+                    }
+                },
                 .Unknown => {
-                    let why = judge_why(before.outcome)
-                    let detail = "it fails with the new compiler, and with the old compiler: $why"
+                    let detail = "it fails with the new compiler, and with the old compiler: ${judge_why(before)}"
                     failures.not_judged.push(judge_failure(command, .None, detail))
                 },
             }
         },
-        .Unknown => {
-            let why = judge_why(after.outcome)
-            failures.not_judged.push(judge_failure(command, .None, "with the new compiler: $why"))
-        },
+        .Unknown => failures.not_judged.push(judge_failure(command, .None, "with the new compiler: ${judge_why(after)}")),
     }
-    Comparison { command: command.clone(), method: .WholeCommand, note: note.clone(), failures }
+    Comparison { command: command.clone(), method: .WholeCommand, note: said, failures }
 }
 
 /// Compares two runs of `blood --json test`, test by test where that is certain.
 pub fn compare_tests(before: Ran, after: Ran) -> Comparison {
     if !judge_finished(before) || !judge_finished(after) {
         return compare_whole("test", before, after, "a run did not finish, so single tests could not be compared")
+    }
+    if has_no_tests(after) && !has_no_tests(before) {
+        return compare_whole("test", before, after, "")
     }
     try {
         let new = judge_read(after)?
@@ -170,7 +196,32 @@ pub fn readable_test_output(ran: Ran) -> str {
 
 /// Whether `blood --json lint --fix` worked and only left warnings, which also makes it exit with 1.
 pub fn lint_left_warnings(ran: Ran) -> bool {
-    false
+    if ran.outcome != .Exited(1) || std.text.from_utf8_lossy(ran.stderr).trim() != "" {
+        return false
+    }
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    let .Some(result) = parsed else { return false }
+    if !result.is_object() || result.len() != 6 {
+        return false
+    }
+    for key in ["schema_version", "count", "errors", "warnings", "advice", "findings"] {
+        if result.get_view(key) is .None {
+            return false
+        }
+    }
+    let .Some(errors) = result.get_view("errors") else { return false }
+    let .Some(findings) = result.get_view("findings") else { return false }
+    if errors.as_u64() != .Some(0) || !findings.is_array() || findings.len() == 0 || judge_number(result, "count") != findings.len() {
+        return false
+    }
+    for i in 0..findings.len() {
+        let .Some(finding) = findings.at_view(i) else { return false }
+        let .Some(fixable) = finding.get_view("fixable") else { return false }
+        if fixable.as_bool() != .Some(false) {
+            return false
+        }
+    }
+    true
 }
 
 /// What a run of `blood --json rewrite` to version `to` left to do by hand.
@@ -189,16 +240,26 @@ pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
         },
     }
     let work: Vec<ManualWork> = []
-    // First, so that the limit can't drop it.
-    if result.get_view("ok") is .Some(ok) && (ok.as_bool() ?? true) == false {
+    // What is about the whole rewrite goes first, so that the limit can't drop it.
+    let failed = false
+    if result.get_view("ok") is .Some(ok) {
+        failed = (ok.as_bool() ?? true) == false
+    }
+    if failed {
         let why = judge_text(result, "message") ?? judge_text(result, "error") ?? "no reason given"
         work.push(judge_note("blood rewrite failed: $why"))
     }
+    if judge_text(result, "to") is .Some(reached) {
+        let wanted = to.clone()
+        if reached == to && !failed {
+            wanted = judge_text(result, "requested_to") ?? to.clone()
+        }
+        if reached != wanted {
+            work.push(judge_note("blood rewrite stopped at Blood $reached instead of $wanted"))
+        }
+    }
     if result.get_view("notes") is .Some(notes) {
         for i in 0..notes.len() {
-            if work.len() >= JUDGE_MANUAL_ITEMS {
-                break
-            }
             if notes.at_view(i) is .Some(element) {
                 work.push(judge_item(element, ""))
             }
@@ -208,9 +269,6 @@ pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
         if result.get_view(list) is .Some(elements) && elements.is_array() {
             let prefix = "${list.replace("_", " ")}: "
             for i in 0..elements.len() {
-                if work.len() >= JUDGE_MANUAL_ITEMS {
-                    break
-                }
                 if elements.at_view(i) is .Some(element) {
                     let item = judge_item(element, prefix)
                     // Only an element of `notes` may be left without a message.
@@ -221,6 +279,11 @@ pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
                 }
             }
         }
+    }
+    if work.len() > JUDGE_MANUAL_ITEMS {
+        let left_out = work.len() - (JUDGE_MANUAL_ITEMS - 1)
+        work.truncate(JUDGE_MANUAL_ITEMS - 1)
+        work.push(judge_note("$left_out more items were left out of this report"))
     }
     work
 }
@@ -283,19 +346,53 @@ priv fn judge_is_no_tests(refusal: JudgeRefusal) -> bool {
     refusal.name == "" && refusal.why == "no matching tests"
 }
 
+/// The first line of a refusal that says a program could not be started.
+priv fn judge_not_started(refusal: str) -> Option<str> {
+    let lines = refusal.split("\n")
+    let .Some(first) = lines.get_cloned(0) else { return .None }
+    if !first.contains(JUDGE_NOT_STARTED) {
+        return .None
+    }
+    .Some(move first)
+}
+
+/// What a test report says about a program that could not be started, if anything.
+priv fn judge_tool_failure(ran: Ran) -> Option<str> {
+    let .Some(report) = judge_report(ran) else { return .None }
+    for choice in report.choices {
+        if judge_not_started(choice.refusal) is .Some(line) {
+            return .Some(line.clone())
+        }
+    }
+    for refusal in report.refusals {
+        if judge_not_started(refusal.why) is .Some(line) {
+            return .Some(line.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a run of `blood --json test` shows that the project has tests.
+priv fn judge_had_tests(ran: Ran) -> bool {
+    let .Some(report) = judge_report(ran) else { return false }
+    !report.choices.is_empty() || !report.exclusions.is_empty()
+}
+
 priv fn judge_case(choice: JudgeChoice) -> JudgeCase {
     let state: JudgeState = .Unknown
     let detail = ""
     if choice.observation is .Some(seen) {
         if seen.stop == "Complete" {
             state = .Passed
-        } else if seen.stop == "Failed" {
+        } else if seen.stop == "Failed" || seen.stop == "Crash" {
             state = .Failed
+        } else if seen.stop == "Skipped" {
+            state = .Skipped
         }
         detail = seen.detail.clone()
     }
     if choice.refusal != "" {
-        state = .Failed
+        state = if judge_not_started(choice.refusal) is .Some(_) { .Unknown } else { .Failed }
         detail = choice.refusal.clone()
     }
     JudgeCase { name: choice.name.clone(), state, detail }
@@ -332,13 +429,18 @@ priv fn judge_read(ran: Ran) -> JudgeRun fails { JudgeUnreadable } {
     let cases: Vec<JudgeCase> = []
     let passed: u64 = 0
     let failed: u64 = 0
+    let skipped = report.exclusions.len()
     for choice in report.choices {
         let case = judge_case(choice)
         if case.state == .Passed {
             passed += 1
         }
-        if choice.observation is .Some(seen) && seen.stop != "Complete" {
-            failed += 1
+        if choice.observation is .Some(seen) {
+            if seen.stop == "Skipped" {
+                skipped += 1
+            } else if seen.stop != "Complete" {
+                failed += 1
+            }
         }
         cases.push(move case)
     }
@@ -349,15 +451,19 @@ priv fn judge_read(ran: Ran) -> JudgeRun fails { JudgeUnreadable } {
         }
     }
     let exit_matches = ran.outcome == .Exited(report.exit_code)
-    if report.omitted != 0 || report.picked != report.choices.len() || report.passed != passed || report.failed != failed || report.refused != report.refusals.len() || !exit_matches {
+    if report.omitted != 0 || report.picked != report.choices.len() || report.passed != passed || report.failed != failed || report.skipped != skipped || report.refused != report.refusals.len() || !exit_matches {
         fail JudgeUnreadable { reason: "the counts in its output do not add up" }
     }
     for refusal in report.refusals {
         if !judge_is_no_tests(refusal) && judge_find(index, refusal.name) is .None {
+            if judge_not_started(refusal.why) is .Some(_) {
+                fail JudgeUnreadable { reason: "a program it needs could not be started" }
+            }
             fail JudgeUnreadable { reason: "the tests could not be loaded" }
         }
     }
-    JudgeRun { cases, index }
+    let excluded = judge_index([exclusion.name.clone() for exclusion in report.exclusions])
+    JudgeRun { cases, index, excluded }
 }
 
 priv fn judge_by_test(old: JudgeRun, new: JudgeRun) -> Comparison {
@@ -366,7 +472,7 @@ priv fn judge_by_test(old: JudgeRun, new: JudgeRun) -> Comparison {
         let before: Option<u64> = judge_find(old.index, case.name)
         let was: Option<JudgeState> = match before {
             .Some(i) => .Some(old.cases[i].state),
-            .None => .None,
+            .None => if judge_find(old.excluded, case.name) is .Some(_) { .Some(.Skipped) } else { .None },
         }
         match case.state {
             .Passed => {
@@ -381,14 +487,28 @@ priv fn judge_by_test(old: JudgeRun, new: JudgeRun) -> Comparison {
                         let detail = "it timed out or was not finished with the old compiler, and fails with the new one: ${case.detail}"
                         failures.not_judged.push(judge_test_failure(case.name, detail))
                     },
+                    .Some(.Skipped) => {
+                        let detail = "it was skipped with the old compiler, and fails with the new one: ${case.detail}"
+                        failures.not_judged.push(judge_test_failure(case.name, detail))
+                    },
                     _ => failures.new.push(judge_test_failure(case.name, case.detail)),
+                }
+            },
+            .Skipped => {
+                match was {
+                    .Some(.Passed) | .Some(.Failed) | .Some(.Unknown) => {
+                        let detail = "it was skipped with the new compiler: ${case.detail}"
+                        failures.not_judged.push(judge_test_failure(case.name, detail))
+                    },
+                    _ => {},
                 }
             },
             .Unknown => failures.not_judged.push(judge_test_failure(case.name, case.detail)),
         }
     }
     for case in old.cases {
-        if judge_find(new.index, case.name) is .None {
+        let skipped_in_both = case.state == .Skipped && judge_find(new.excluded, case.name) is .Some(_)
+        if judge_find(new.index, case.name) is .None && !skipped_in_both {
             failures.not_judged.push(judge_test_failure(case.name, "it did not run with the new compiler"))
         }
     }
@@ -407,7 +527,7 @@ priv fn judge_verdict(command: str, ran: Ran) -> JudgeVerdict {
     if command == "test" && has_no_tests(ran) {
         return .Good
     }
-    if !judge_finished(ran) {
+    if !judge_finished(ran) || command == "test" && judge_tool_failure(ran) is .Some(_) {
         return .Unknown
     }
     if ran.outcome == .Exited(0) {
@@ -418,8 +538,11 @@ priv fn judge_verdict(command: str, ran: Ran) -> JudgeVerdict {
 }
 
 /// Why a run whose verdict is unknown says nothing.
-priv fn judge_why(outcome: Outcome) -> str {
-    match outcome {
+priv fn judge_why(ran: Ran) -> str {
+    if judge_finished(ran) && judge_tool_failure(ran) is .Some(line) {
+        return "it could not run: $line"
+    }
+    match ran.outcome {
         .Exited(code) => "it could not run: exit code $code",
         .Signalled(number) => "it was stopped by signal $number",
         .TimedOut => "it timed out",
