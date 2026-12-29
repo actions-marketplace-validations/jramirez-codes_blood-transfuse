@@ -1,14 +1,21 @@
 namespace transfuse
 
+const RELEASE_PREFIX: str = "https://github.com/anomalyco/blood/releases/tag/v"
+
 /// Reads a plain `X.Y.Z`: no `v`, no pre-release and no build part.
 pub fn parse_version(text: str) -> Option<semver.Version> {
-    let _ = text.len()
-    .None
+    let version = try { semver.Version.parse(text)? } catch {
+        semver.Error { .. } => return .None
+    }
+    if version.is_prerelease() || version.has_build() { return .None }
+    .Some(move version)
 }
 
 /// Reads the version from the address of a release page,
 /// `https://github.com/anomalyco/blood/releases/tag/vX.Y.Z`.
 pub fn version_from_release_url(url: str) -> Option<semver.Version> {
-    let _ = url.len()
-    .None
+    let address = url.trim()
+    if !address.starts_with(RELEASE_PREFIX) { return .None }
+    let tag = "${address[RELEASE_PREFIX.len()..]}"
+    parse_version(tag)
 }
