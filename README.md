@@ -1,4 +1,4 @@
-# transfuse
+# blood-transfuse
 
 Opens a tested upgrade pull request when a new [Blood](https://blood-lang.org) version ships.
 

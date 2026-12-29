@@ -1,4 +1,4 @@
-# transfuse
+# blood-transfuse
 
 An opt-in GitHub Action that upgrades a Blood project to the newest compiler release and
 opens one tested pull request. `upgrade.py` is the engine and also runs from a terminal.
