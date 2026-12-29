@@ -4,11 +4,19 @@ namespace transfuse
 /// and `to`, which are parsed versions, it only ever goes inside `report_fence`.
 pub fn pr_body(report: Report) -> str {
     if report.status == .UpToDate {
-        return "This project already uses Blood ${report.to}. Nothing to do."
+        return report_up_to_date(report)
     }
     let body = report_body(report, true)
     // Built again rather than cut: a cut could remove a closing fence.
     if body.len() > 60000 { report_body(report, false) } else { body }
+}
+
+priv fn report_up_to_date(report: Report) -> str {
+    if parse_version(report.from) is .Some(from) && parse_version(report.to) is .Some(to)
+        && semver.Version.cmp_precedence(from, to) == .Greater {
+        return "This project uses Blood ${report.from}, which is newer than the latest release ${report.to}. There is nothing to do."
+    }
+    "This project already uses Blood ${report.from}. Nothing to do."
 }
 
 /// Without `blocks`, only headings and counts stand for the lists, so the body stays small.
@@ -34,8 +42,10 @@ priv fn report_body(report: Report, blocks: bool) -> str {
     parts.push(move table)
 
     if report.pin_held {
-        parts.push("### The pin was not changed")
-        parts.push("blood rewrite kept the old toolchain pin because some steps are left to do by hand.")
+        parts.push("### The pin is not on ${report.to}")
+        parts.push(
+            "After the upgrade the project's toolchain: pin does not say ${report.to}. The upgrade steps and the list below may say why.",
+        )
     }
 
     let new: Vec<str> = []
@@ -84,9 +94,7 @@ priv fn report_body(report: Report, blocks: bool) -> str {
     let steps: Vec<str> = []
     let failed_steps: u64 = 0
     for c in report.commands {
-        if c.phase != .Upgrade || report_exited_with(c, 0) { continue }
-        // Exit status 1 of `lint --fix` only means that warnings are left.
-        if c.command == "lint --fix" && report_exited_with(c, 1) { continue }
+        if c.phase != .Upgrade || c.ok { continue }
         failed_steps += 1
         if steps.len() == 20 { continue }
         let entry = report_line("blood ${c.command}")
@@ -101,11 +109,17 @@ priv fn report_body(report: Report, blocks: bool) -> str {
         parts.push(report_block(steps, failed_steps, blocks))
     }
 
-    for c in report.comparisons {
-        if c.method == .WholeCommand && c.command == "test" && !c.note.is_empty() {
-            parts.push("Single tests could not be compared, so the results are for the whole test command.")
-            break
+    if report_compared_whole(report, "check", false) && report_failed_both(report, "check") {
+        parts.push(
+            "blood check failed with both compilers and is compared as a whole, so new problems may be hidden among the old ones.",
+        )
+    }
+    if report_compared_whole(report, "test", true) {
+        let text = "Single tests could not be compared, so the results are for the whole test command."
+        if report_failed_both(report, "test") {
+            text.push(" It failed with both compilers, so new failures may be hidden in it.")
         }
+        parts.push(move text)
     }
     parts.push("Everything else is in report.json. Written by blood-transfuse; please review it like any other change.")
     std.text.join(parts, "\n\n")
@@ -126,10 +140,25 @@ priv fn report_cell(report: Report, phase: Phase, command: str) -> str {
     "not run"
 }
 
-priv fn report_exited_with(c: CommandReport, code: u64) -> bool {
-    if c.outcome != "exited" { return false }
-    let .Some(got) = c.exit_code else { return false }
-    got == code
+priv fn report_compared_whole(report: Report, command: str, needs_note: bool) -> bool {
+    for c in report.comparisons {
+        if c.method == .WholeCommand && c.command == command && !(needs_note && c.note.is_empty()) { return true }
+    }
+    false
+}
+
+/// The command exited with a failure both before and after the upgrade.
+priv fn report_failed_both(report: Report, command: str) -> bool {
+    let before = false
+    let after = false
+    for c in report.commands {
+        if c.command != command || c.ok { continue }
+        let .Some(code) = c.exit_code else { continue }
+        if code == 0 { continue }
+        if c.phase == .Before { before = true }
+        if c.phase == .After { after = true }
+    }
+    before && after
 }
 
 /// Adds a heading with the count and one block, or nothing for an empty list.
@@ -224,5 +253,6 @@ priv fn report_fence(text: str) -> str {
 priv fn report_dropped(c: u32) -> bool {
     if c == '\n' || c == '\t' { return false }
     c < 0x20 || (c >= 0x7F && c <= 0x9F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
-        || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF
+        || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF || c == 0x061C || (c >= 0x2060 && c <= 0x2064)
+        || (c >= 0xE0000 && c <= 0xE007F)
 }

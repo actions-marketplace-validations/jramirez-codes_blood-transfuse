@@ -121,7 +121,76 @@ test "report: hostile text survives the JSON" {
 }
 
 test "report: up to date is one sentence" {
-    assert pr_body(report_sample(.UpToDate)) == "This project already uses Blood 0.0.26. Nothing to do."
+    let report = report_sample(.UpToDate)
+    report.from = "0.0.26"
+    assert pr_body(report) == "This project already uses Blood 0.0.26. Nothing to do."
+}
+
+test "report: a project ahead of the latest release is told so" {
+    let report = report_sample(.UpToDate)
+    report.from = "0.0.100"
+    assert pr_body(report)
+        == "This project uses Blood 0.0.100, which is newer than the latest release 0.0.26. There is nothing to do."
+}
+
+test "report: an upgrade step is listed exactly when it is not ok" {
+    let report = report_sample(.NeedsWork)
+    let warned = report_command(.Upgrade, "lint --fix", "exited", .Some(1), "warnings")
+    warned.ok = true
+    report.commands.push(move warned)
+    assert !pr_body(report).contains("### Upgrade steps that failed")
+    report.commands.push(report_command(.Upgrade, "lint --fix", "exited", .Some(1), "errors"))
+    let body = pr_body(report)
+    assert body.contains("### Upgrade steps that failed\n\n```text\nblood lint --fix\n  errors\n```")
+    assert !body.contains("warnings")
+}
+
+test "report: a whole-command check that failed twice may hide problems" {
+    let sentence = "blood check failed with both compilers"
+    let cases: Vec<(Option<u64>, Option<u64>, bool)> = [
+        (.Some(1), .Some(1), true),
+        (.Some(0), .Some(1), false),
+        (.Some(1), .Some(0), false),
+        (.None, .Some(1), false),
+        (.Some(1), .None, false),
+    ]
+    for (before, after, said) in cases {
+        let report = report_sample(.NeedsWork)
+        report.commands.push(report_command(.Before, "check", "exited", before, ""))
+        report.commands.push(report_command(.After, "check", "exited", after, ""))
+        assert !pr_body(report).contains(sentence)
+        report.comparisons.push(ComparisonReport { command: "check", method: .WholeCommand, note: "" })
+        assert pr_body(report).contains(sentence) == said
+    }
+}
+
+test "report: a whole-command test says when failures may be hidden" {
+    let report = report_sample(.NeedsWork)
+    report.commands.push(report_command(.Before, "test", "exited", .Some(1), ""))
+    report.comparisons.push(ComparisonReport { command: "test", method: .WholeCommand, note: "SECRET" })
+    report.comparisons.push(ComparisonReport { command: "OTHER", method: .WholeCommand, note: "SECRET" })
+    let once = pr_body(report)
+    assert once.contains("for the whole test command.") && !once.contains("may be hidden")
+    report.commands.push(report_command(.After, "test", "exited", .Some(1), ""))
+    let both = pr_body(report)
+    assert both.contains("for the whole test command. It failed with both compilers, so new failures may be hidden")
+    assert !both.contains("SECRET") && !both.contains("OTHER")
+}
+
+test "report: a held pin claims no reason" {
+    let report = report_sample(.NeedsWork)
+    report.pin_held = true
+    let body = pr_body(report)
+    assert body.contains("### The pin is not on 0.0.26\n\nAfter the upgrade the project's toolchain: pin does not say 0.0.26.")
+    assert !body.contains("because")
+}
+
+test "report: invisible characters are dropped" {
+    let report = report_sample(.NeedsWork)
+    report.failures.fixed.push(
+        report_failure("a\u{061C}b\u{2060}c\u{2064}d\u{E0000}e\u{E0041}f\u{E007F}g", ""),
+    )
+    assert pr_body(report).contains("```text\nabcdefg\n```")
 }
 
 test "report: a clean upgrade has no lists" {
@@ -130,7 +199,9 @@ test "report: a clean upgrade has no lists" {
         report.commands.push(report_command(.Before, command, "exited", .Some(0), ""))
         report.commands.push(report_command(.After, command, "exited", .Some(0), ""))
     }
-    report.commands.push(report_command(.Upgrade, "lint --fix", "exited", .Some(1), "warnings"))
+    let warned = report_command(.Upgrade, "lint --fix", "exited", .Some(1), "warnings")
+    warned.ok = true
+    report.commands.push(move warned)
     report.comparisons.push(ComparisonReport { command: "test", method: .SingleTests, note: "" })
     let expected = std.text.join(
         [
@@ -165,7 +236,7 @@ test "report: needs work shows every section in order" {
         "**This needs work before merging.**",
         "| blood check | passed | not run |",
         "| blood test | not run | failed (exit 1) |",
-        "### The pin was not changed",
+        "### The pin is not on 0.0.26",
         "### New failures (2)\n\n```text\noops\n  oops\nblood oops\n  oops\n```",
         "### Not judged (1)\n\nThese did not finish",
         "```text\noops: oops\n```",
