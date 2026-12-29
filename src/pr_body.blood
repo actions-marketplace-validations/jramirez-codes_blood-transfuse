@@ -1,0 +1,224 @@
+namespace transfuse
+
+/// The text of `pr_body.md`. Text from the project and its tools is untrusted: apart from `from`
+/// and `to`, which are parsed versions, it only ever goes inside `report_fence`.
+pub fn pr_body(report: Report) -> str {
+    if report.status == .UpToDate {
+        return "This project already uses Blood ${report.to}. Nothing to do."
+    }
+    let body = report_body(report, true)
+    // Built again rather than cut: a cut could remove a closing fence.
+    if body.len() > 60000 { report_body(report, false) } else { body }
+}
+
+/// Without `blocks`, only headings and counts stand for the lists, so the body stays small.
+priv fn report_body(report: Report, blocks: bool) -> str {
+    let parts: Vec<str> = []
+    parts.push("Upgrades Blood from ${report.from} to ${report.to}.")
+    if report.status == .Clean {
+        parts.push("The project checks and its tests pass with the new compiler.")
+    } else {
+        parts.push("**This needs work before merging.**")
+    }
+
+    let table = "| | Before | After |\n|---|---|---|"
+    for command in ["check", "test"] {
+        let before = report_cell(report, .Before, command)
+        let after = report_cell(report, .After, command)
+        table.push("\n| blood $command | $before | $after |")
+    }
+    parts.push(move table)
+
+    if report.pin_held {
+        parts.push("### The pin was not changed")
+        parts.push("blood rewrite kept the old toolchain pin because some steps are left to do by hand.")
+    }
+
+    let new: Vec<str> = []
+    for f in report.failures.new {
+        if new.len() == 20 { break }
+        let entry = report_name(f)
+        if !f.detail.is_empty() {
+            entry.push("\n")
+            entry.push(report_indent(shorten(f.detail, 1500)))
+        }
+        new.push(move entry)
+    }
+    report_section(mut parts, "New failures", "", new, report.failures.new.len(), blocks)
+
+    let not_judged: Vec<str> = []
+    for f in report.failures.not_judged {
+        if not_judged.len() == 20 { break }
+        let entry = report_name(f)
+        if !f.detail.is_empty() {
+            entry.push(": ")
+            entry.push(report_line(f.detail))
+        }
+        not_judged.push(move entry)
+    }
+    report_section(
+        mut parts,
+        "Not judged",
+        "These did not finish or could not be compared, so they are not counted as passing.",
+        not_judged,
+        report.failures.not_judged.len(),
+        blocks,
+    )
+
+    let already = report_names(report.failures.already_failing)
+    report_section(mut parts, "Already failing before", "", already, report.failures.already_failing.len(), blocks)
+    let fixed = report_names(report.failures.fixed)
+    report_section(mut parts, "Fixed", "", fixed, report.failures.fixed.len(), blocks)
+
+    let manual: Vec<str> = []
+    for work in report.manual_work {
+        if manual.len() == 20 { break }
+        manual.push(report_manual_line(work))
+    }
+    report_section(mut parts, "Left to do by hand", "", manual, report.manual_work.len(), blocks)
+
+    let steps: Vec<str> = []
+    let failed_steps: u64 = 0
+    for c in report.commands {
+        if c.phase != .Upgrade || report_exited_with(c, 0) { continue }
+        // Exit status 1 of `lint --fix` only means that warnings are left.
+        if c.command == "lint --fix" && report_exited_with(c, 1) { continue }
+        failed_steps += 1
+        if steps.len() == 20 { continue }
+        let entry = report_line("blood ${c.command}")
+        if !c.output.is_empty() {
+            entry.push("\n")
+            entry.push(report_indent(shorten(c.output, 1000)))
+        }
+        steps.push(move entry)
+    }
+    if failed_steps > 0 {
+        parts.push("### Upgrade steps that failed")
+        parts.push(report_block(steps, failed_steps, blocks))
+    }
+
+    for c in report.comparisons {
+        if c.method == .WholeCommand && c.command == "test" && !c.note.is_empty() {
+            parts.push("Single tests could not be compared, so the results are for the whole test command.")
+            break
+        }
+    }
+    parts.push("Everything else is in report.json. Written by blood-transfuse; please review it like any other change.")
+    std.text.join(parts, "\n\n")
+}
+
+/// One table cell, in our own words: nothing the command wrote is copied into it.
+priv fn report_cell(report: Report, phase: Phase, command: str) -> str {
+    for c in report.commands {
+        if c.phase != phase || c.command != command { continue }
+        if c.outcome == "timed_out" { return "timed out" }
+        if c.outcome == "signalled" { return "stopped by a signal" }
+        if c.outcome != "exited" { return "could not run" }
+        let .Some(code) = c.exit_code else { return "could not run" }
+        if code == 0 { return "passed" }
+        if command == "test" && code == 2 && c.output == "no tests" { return "no tests" }
+        return "failed (exit $code)"
+    }
+    "not run"
+}
+
+priv fn report_exited_with(c: CommandReport, code: u64) -> bool {
+    if c.outcome != "exited" { return false }
+    let .Some(got) = c.exit_code else { return false }
+    got == code
+}
+
+/// Adds a heading with the count and one block, or nothing for an empty list.
+priv fn report_section(mut parts: Vec<str>, title: str, intro: str, entries: Vec<str>, total: u64, blocks: bool) {
+    if total == 0 { return }
+    parts.push("### $title ($total)")
+    if !intro.is_empty() { parts.push(intro.clone()) }
+    parts.push(report_block(entries, total, blocks))
+}
+
+priv fn report_block(entries: Vec<str>, total: u64, blocks: bool) -> str {
+    if !blocks { return "See report.json." }
+    let text = std.text.join(entries, "\n")
+    if total > entries.len() {
+        text.push("\nand ${total - entries.len()} more in report.json")
+    }
+    report_fence(text)
+}
+
+/// Untrusted text on one line, at most 300 bytes and the note on what was left out.
+priv fn report_line(text: str) -> str {
+    let short = shorten(text, 300)
+    let out = short.replace("\r\n", " ")
+    for end in ["\r", "\n", "\u{2028}", "\u{2029}"] {
+        out = out.replace(end, " ")
+    }
+    out
+}
+
+priv fn report_name(f: Failure) -> str {
+    let .Some(name) = f.test_name else { return report_line("blood ${f.command}") }
+    report_line(name)
+}
+
+priv fn report_names(failures: Vec<Failure>) -> Vec<str> {
+    let names: Vec<str> = []
+    for f in failures {
+        if names.len() == 20 { break }
+        names.push(report_name(f))
+    }
+    names
+}
+
+priv fn report_indent(text: str) -> str {
+    let unix = text.replace("\r\n", "\n").replace("\r", "\n")
+    let out = "  "
+    out.push(unix.replace("\n", "\n  "))
+    out
+}
+
+/// `PATH:LINE:COLUMN SYMBOL: MESSAGE`, without the parts that are unknown.
+priv fn report_manual_line(work: ManualWork) -> str {
+    let place: Vec<str> = []
+    if !work.path.is_empty() { place.push(report_line(work.path)) }
+    if work.line > 0 { place.push("${work.line}") }
+    if work.column > 0 { place.push("${work.column}") }
+    let out = std.text.join(place, ":")
+    if !work.symbol.is_empty() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(report_line(work.symbol))
+    }
+    if !out.is_empty() { out.push(": ") }
+    out.push(report_line(work.message))
+    out
+}
+
+/// Puts untrusted text in a code block it can't close: the fence is longer than any run of
+/// backticks in the text. Every `@` is also broken, so that no mention could ever work.
+priv fn report_fence(text: str) -> str {
+    let unix = text.replace("\r\n", "\n").replace("\r", "\n")
+    let clean = ""
+    let run: u64 = 0
+    let longest: u64 = 2
+    for c in unix.chars() {
+        let ch: u32 = if c == 0x2028 || c == 0x2029 { 0x0A } else { c }
+        if report_dropped(ch) { continue }
+        if ch == '`' {
+            run += 1
+            if run > longest { longest = run }
+        } else {
+            run = 0
+        }
+        std.text.push_char(mut clean, std.text.Char(ch))
+        if ch == '@' { clean.push("\u{200B}") }
+    }
+    let fence = std.text.repeat("`", longest + 1)
+    let end = if clean.ends_with("\n") { "" } else { "\n" }
+    "${fence}text\n$clean$end$fence"
+}
+
+/// Control characters, and the invisible ones that hide or reorder text.
+priv fn report_dropped(c: u32) -> bool {
+    if c == '\n' || c == '\t' { return false }
+    c < 0x20 || (c >= 0x7F && c <= 0x9F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF
+}

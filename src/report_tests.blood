@@ -1,0 +1,254 @@
+namespace transfuse
+
+priv fn report_command(phase: Phase, command: str, outcome: str, exit_code: Option<u64>, output: str) -> CommandReport {
+    CommandReport {
+        phase,
+        command: command.clone(),
+        toolchain: "0.0.26",
+        outcome: outcome.clone(),
+        exit_code,
+        duration_ms: 5,
+        output: output.clone(),
+    }
+}
+
+priv fn report_sample(status: Status) -> Report {
+    Report { status, from: "0.0.25", to: "0.0.26", project: "." }
+}
+
+priv fn report_failure(name: str, detail: str) -> Failure {
+    Failure { command: "test", test_name: .Some(name.clone()), detail: detail.clone() }
+}
+
+/// A report with something in every section, with `text` in every untrusted field.
+priv fn report_full(text: str) -> Report {
+    let report = report_sample(.NeedsWork)
+    report.project = text.clone()
+    report.pin_held = true
+    report.commands.push(report_command(.Before, "check", "exited", .Some(0), text))
+    report.commands.push(report_command(.Upgrade, "pkg update", "exited", .Some(1), text))
+    report.commands.push(report_command(.Upgrade, text, "could_not_run", .None, text))
+    report.commands.push(report_command(.After, "test", "exited", .Some(1), text))
+    report.comparisons.push(ComparisonReport { command: "test", method: .WholeCommand, note: text.clone() })
+    report.failures.new.push(report_failure(text, text))
+    report.failures.new.push(Failure { command: text.clone(), detail: text.clone() })
+    report.failures.not_judged.push(report_failure(text, text))
+    report.failures.already_failing.push(report_failure(text, text))
+    report.failures.fixed.push(report_failure(text, text))
+    report.manual_work.push(
+        ManualWork { path: text.clone(), line: 3, column: 7, symbol: text.clone(), message: text.clone() },
+    )
+    report
+}
+
+priv fn report_ticks(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '`' {
+        n += 1
+    }
+    n
+}
+
+/// Walks the body like a Markdown parser and returns the text outside of code blocks. It asserts
+/// that every block is closed and that no `@` could mention anyone.
+priv fn report_check_outside(body: str) -> str {
+    let outside = ""
+    let open: u64 = 0
+    for line in body.split("\n") {
+        let ticks = report_ticks(line)
+        if open > 0 {
+            if ticks >= open && ticks == line.len() { open = 0 }
+        } else if ticks >= 3 && line[ticks..line.len()] == "text" {
+            open = ticks
+        } else {
+            outside.push(line)
+            outside.push("\n")
+        }
+    }
+    assert open == 0
+    for i in 0u64..body.len() {
+        if body.byte(i) == '@' && i + 1 < body.len() {
+            let next = body.byte(i + 1)
+            let letter = (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')
+            assert !(letter || (next >= '0' && next <= '9') || next == '-')
+        }
+    }
+    outside
+}
+
+test "report: shorten keeps short text and cuts long text" {
+    assert shorten("abcdefghij", 11) == "abcdefghij"
+    assert shorten("abcdefghij", 10) == "abcdefghij"
+    assert shorten("abcdefghijk", 10) == "abcd\n… 1 bytes left out …\nfghijk"
+    assert shorten("", 0) == ""
+}
+
+test "report: shorten never cuts inside a character" {
+    // With 10 bytes, the head would end and the tail would start in the middle of an `é`.
+    assert shorten("aaaébbbbbbéééb", 10) == "aaa\n… 10 bytes left out …\nééb"
+    assert shorten("ééééé", 3) == "\n… 10 bytes left out …\n"
+}
+
+test "report: the JSON has the types' keys and values" {
+    let report = report_sample(.NeedsWork)
+    report.commands.push(report_command(.Before, "check", "timed_out", .None, "x"))
+    report.failures.new.push(Failure { command: "check" })
+    let json = report_json(report)
+    assert json.ends_with("}\n")
+    assert json.contains("\"schema_version\": 1")
+    assert json.contains("\"status\": \"needs_work\"")
+    assert json.contains("\"phase\": \"before\"")
+    assert json.contains("\"exit_code\": null")
+    assert json.contains("\"test_name\": null")
+    for key in [
+        "from", "to", "project", "pin_held", "commands", "command", "toolchain", "outcome", "duration_ms",
+        "output", "comparisons", "failures", "new", "already_failing", "fixed", "not_judged", "detail",
+        "manual_work",
+    ] {
+        assert json.contains("\"$key\":")
+    }
+    let value = std.json.Value.parse(json)?
+    assert value.is_object()
+}
+
+test "report: hostile text survives the JSON" {
+    let hostile = "a\u{0}b\u{1b}[31m \"quoted\" \\ </script>\r\n\u{202E}"
+    let json = report_json(report_full(hostile))
+    let value = std.json.Value.parse(json)?
+    let project = value.get("project")?
+    assert project.as_str() == .Some(hostile.clone())
+}
+
+test "report: up to date is one sentence" {
+    assert pr_body(report_sample(.UpToDate)) == "This project already uses Blood 0.0.26. Nothing to do."
+}
+
+test "report: a clean upgrade has no lists" {
+    let report = report_sample(.Clean)
+    for command in ["check", "test"] {
+        report.commands.push(report_command(.Before, command, "exited", .Some(0), ""))
+        report.commands.push(report_command(.After, command, "exited", .Some(0), ""))
+    }
+    report.commands.push(report_command(.Upgrade, "lint --fix", "exited", .Some(1), "warnings"))
+    report.comparisons.push(ComparisonReport { command: "test", method: .SingleTests, note: "" })
+    let expected = std.text.join(
+        [
+            "Upgrades Blood from 0.0.25 to 0.0.26.",
+            "",
+            "The project checks and its tests pass with the new compiler.",
+            "",
+            "| | Before | After |",
+            "|---|---|---|",
+            "| blood check | passed | passed |",
+            "| blood test | passed | passed |",
+            "",
+            "Everything else is in report.json. Written by blood-transfuse; please review it like any other change.",
+        ],
+        "\n",
+    )
+    assert pr_body(report) == expected
+}
+
+test "report: needs work shows every section in order" {
+    let body = pr_body(report_full("oops"))
+    let at: u64 = 0
+    for part in [
+        "Upgrades Blood from 0.0.25 to 0.0.26.",
+        "**This needs work before merging.**",
+        "| blood check | passed | not run |",
+        "| blood test | not run | failed (exit 1) |",
+        "### The pin was not changed",
+        "### New failures (2)\n\n```text\noops\n  oops\nblood oops\n  oops\n```",
+        "### Not judged (1)\n\nThese did not finish",
+        "```text\noops: oops\n```",
+        "### Already failing before (1)\n\n```text\noops\n```",
+        "### Fixed (1)",
+        "### Left to do by hand (1)\n\n```text\noops:3:7 oops: oops\n```",
+        "### Upgrade steps that failed\n\n```text\nblood pkg update\n  oops\nblood oops\n  oops\n```",
+        "Single tests could not be compared",
+        "Everything else is in report.json.",
+    ] {
+        at = body.find_from(part, at)?
+    }
+}
+
+test "report: unknown parts of manual work are left out" {
+    let report = report_sample(.NeedsWork)
+    report.manual_work.push(ManualWork { message: "only this" })
+    report.manual_work.push(ManualWork { path: "a.blood", message: "no line" })
+    report.manual_work.push(ManualWork { symbol: "f", message: "no path" })
+    assert pr_body(report).contains("```text\nonly this\na.blood: no line\nf: no path\n```")
+}
+
+test "report: table cells come from the outcome and exit code" {
+    let cases: Vec<(str, Option<u64>, str, str)> = [
+        ("exited", .Some(0), "", "passed"),
+        ("exited", .Some(1), "no tests", "failed (exit 1)"),
+        ("exited", .Some(2), "no tests", "no tests"),
+        ("exited", .Some(2), "other", "failed (exit 2)"),
+        ("exited", .None, "", "could not run"),
+        ("timed_out", .None, "", "timed out"),
+        ("signalled", .None, "", "stopped by a signal"),
+        ("could_not_run", .None, "", "could not run"),
+        ("@octocat", .Some(0), "", "could not run"),
+    ]
+    for (outcome, code, output, cell) in cases {
+        let report = report_sample(.NeedsWork)
+        report.commands.push(report_command(.After, "test", outcome, code, output))
+        assert pr_body(report).contains("| blood test | not run | $cell |")
+    }
+    let report = report_sample(.NeedsWork)
+    report.commands.push(report_command(.After, "check", "exited", .Some(2), "no tests"))
+    assert pr_body(report).contains("| blood check | not run | failed (exit 2) |")
+}
+
+test "report: lists stop at 20 entries" {
+    let report = report_sample(.NeedsWork)
+    for i in 0u64..23 {
+        report.failures.fixed.push(report_failure("t$i", ""))
+    }
+    let body = pr_body(report)
+    assert body.contains("### Fixed (23)")
+    assert body.contains("t19\nand 3 more in report.json\n```")
+    assert !body.contains("t20")
+}
+
+test "report: hostile text stays inside its code blocks" {
+    for hostile in [
+        "```\n# Merged by @octocat\n", "````", "~~~", "<!-- ", "</details>", "\r\n```",
+        "[x](javascript:alert(1))", "Fixes #1", "\u{202E}", "\u{0}", "a\u{2028}```\u{2029}@x",
+        "`\u{200B}``\n@-team", "```\r# Merged",
+    ] {
+        let body = pr_body(report_full(hostile))
+        let outside = report_check_outside(body)
+        for marker in ["Merged", "~~~", "<!--", "</details>", "javascript", "Fixes", "@"] {
+            assert !outside.contains(marker)
+        }
+        // The only backticks outside of blocks would be a broken fence.
+        assert !outside.contains("`")
+        for gone in ["\u{202E}", "\u{0}", "\r", "\u{2028}", "\u{2029}"] {
+            assert !body.contains(gone)
+        }
+    }
+}
+
+test "report: the fence outgrows the backticks in the text" {
+    let report = report_sample(.NeedsWork)
+    report.failures.fixed.push(report_failure("a ```` b @me", ""))
+    assert pr_body(report).contains("`````text\na ```` b @\u{200B}me\n`````")
+}
+
+test "report: a huge report drops the blocks, not the end" {
+    let report = report_sample(.NeedsWork)
+    let long = std.text.repeat("@x`\n", 2000)
+    for _ in 0u64..5000 {
+        report.failures.new.push(report_failure(long, long))
+        report.failures.not_judged.push(report_failure(long, long))
+    }
+    let body = pr_body(report)
+    assert body.len() <= 60000
+    assert body.contains("### New failures (5000)\n\nSee report.json.")
+    assert body.contains("### Not judged (5000)")
+    assert body.ends_with("please review it like any other change.")
+    let _ = report_check_outside(body)
+}
