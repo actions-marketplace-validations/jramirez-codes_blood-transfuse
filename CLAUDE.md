@@ -1,18 +1,32 @@
 # blood-transfuse
 
 An opt-in GitHub Action that upgrades a Blood project to the newest compiler release and
-opens one tested pull request. `upgrade.py` is the engine and also runs from a terminal.
+opens one tested pull request. The engine is a command-line program written in Blood; the
+Action only downloads its prebuilt binary and runs it.
 
 ## Rules for the code
-- Python 3.10+, standard library only. No dependencies. Not written in Blood: Blood releases
-  would break the tool that handles them.
-- Tests: `python3 -m unittest discover -v`. They need no network, no Blood and no Clang: use a
-  fake `blood` executable and local fixtures.
-- Run commands as argument lists, never through a shell, always with a timeout.
+- Everything is written in Blood. The only exceptions are the Action's YAML, `dev/` and tiny
+  shell steps inside the YAML.
+- This repository is pinned to one Blood version (`package.blood` and
+  `dev/Dockerfile`). Users get a prebuilt binary, so a new Blood release can't break it.
+- Blood and Clang aren't installed on this machine. Use `dev/blood check`, `dev/blood lint`,
+  `dev/blood test`, `dev/blood build --release -o blood-transfuse`. It runs them in Docker.
+- Blood is new and you weren't trained on it. Before writing any, read
+  `dev/blood --sh 'cat /opt/blood/share/skill/SKILL.md'` and the topics of `dev/blood guide` you
+  need (language, effects, ownership, testing, traps). Look up APIs in
+  `/opt/blood/share/skill/std.sig` and `pkg.sig` in the container; never guess them.
+- Prefer std and first-party `source: .Blood` packages. No community packages.
+- Blood's TLS is unaudited: download with the system `curl`, over HTTPS only. Use the system
+  `git` too. Hash with `std.crypto`.
+- Keep decisions (versions, sorting failures, PR text) in pure functions, and reach processes,
+  files, environment and clock through services, so tests can replace them.
+- Tests need no network and no other compiler. Run processes from an argument list, never
+  through a shell, always with a timeout, and stop the whole process group on timeout.
 
 ## Rules for agents
-- Never run, build, check or test other people's Blood projects on this machine, and don't
-  install Blood or Clang on it. Real-project trials are done separately, in Docker.
+- Never run, build, check or test other people's Blood projects. Real-project trials are done
+  separately. Don't install Blood or Clang on this machine.
+- symdex may not know Blood. If it returns nothing for `.blood` files, read them with Read.
 - Don't open issues, PRs or comments on any repository but this one. Keep it private.
 
 ## What a run does

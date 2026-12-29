@@ -1,3 +1,4 @@
-__pycache__/
-*.pyc
+/blood-transfuse
+/build/
+.blood/
 .blood-transfuse/
