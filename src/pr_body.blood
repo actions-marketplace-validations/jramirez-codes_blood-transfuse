@@ -57,6 +57,21 @@ priv fn report_body(report: Report, blocks: bool) -> str {
         )
     }
 
+    let added: Vec<str> = []
+    for dep in report.added_deps {
+        if added.len() == 20 { break }
+        let list = if dep.list == .Deps { "deps" } else { "test_deps" }
+        added.push("${report_line(dep.file)}: ${report_line(dep.package)} in $list")
+    }
+    report_section(
+        mut parts,
+        "Dependency entries added",
+        "The new compiler refuses to use packages that package.blood does not list, so these entries were added. They grant no powers. Please review them.",
+        added,
+        report.added_deps.len(),
+        blocks,
+    )
+
     let new: Vec<str> = []
     for f in report.failures.new {
         if new.len() == 20 { break }

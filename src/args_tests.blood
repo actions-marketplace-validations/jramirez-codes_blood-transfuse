@@ -82,3 +82,36 @@ test "args: repeats, folders and unknown options" {
     assert args_outcome(["--x"]) == "error: unknown option \"--x\""
     assert args_outcome(["-x"]) == "error: unknown option \"-x\""
 }
+
+priv fn args_adds_deps(args: Vec<str>) -> bool {
+    let action = try { parse_args(args)? } catch {
+        UsageError { .. } => return false
+    }
+    match move action {
+        .Run(options) => options.add_deps,
+        _ => false,
+    }
+}
+
+test "args: missing dependency entries are added unless --no-add-deps is given" {
+    assert args_adds_deps([])
+    assert args_adds_deps(["proj"])
+    assert !args_adds_deps(["--no-add-deps"])
+    assert args_outcome(["--no-add-deps"]) == ". from=- to=- out=.blood-transfuse timeout=900 toolchains=-"
+    assert HELP.contains("[--no-add-deps]")
+    assert HELP.contains("\n  --no-add-deps      don't add missing dependency entries to package.blood\n")
+}
+
+test "args: --no-add-deps takes no value" {
+    assert args_outcome(["--no-add-deps", "proj"]) == "proj from=- to=- out=.blood-transfuse timeout=900 toolchains=-"
+    assert args_outcome(["--no-add-deps=x"]) == "error: --no-add-deps takes no value"
+    assert args_outcome(["--no-add-deps="]) == "error: --no-add-deps takes no value"
+    assert args_outcome(["--no-add-deps", "--no-add-deps"]) == "error: --no-add-deps is given twice"
+    assert args_outcome(["--out", "--no-add-deps"]) == "error: --out needs a value"
+}
+
+test "args: after -- the flag's name is a folder" {
+    let args: Vec<str> = ["--", "--no-add-deps"]
+    assert args_adds_deps(args)
+    assert args_outcome(args) == "--no-add-deps from=- to=- out=.blood-transfuse timeout=900 toolchains=-"
+}
