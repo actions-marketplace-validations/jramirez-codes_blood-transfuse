@@ -26,6 +26,7 @@ priv fn report_full(text: str) -> Report {
     let report = report_sample(.NeedsWork)
     report.project = text.clone()
     report.pin_held = true
+    report.no_baseline = text.clone()
     report.commands.push(report_command(.Before, "check", "exited", .Some(0), text))
     report.commands.push(report_command(.Upgrade, "pkg update", "exited", .Some(1), text))
     report.commands.push(report_command(.Upgrade, text, "could_not_run", .None, text))
@@ -104,7 +105,7 @@ test "report: the JSON has the types' keys and values" {
     for key in [
         "from", "to", "project", "pin_held", "commands", "command", "toolchain", "outcome", "duration_ms",
         "output", "comparisons", "failures", "new", "already_failing", "fixed", "not_judged", "detail",
-        "manual_work",
+        "manual_work", "no_baseline",
     ] {
         assert json.contains("\"$key\":")
     }
@@ -175,6 +176,34 @@ test "report: a whole-command test says when failures may be hidden" {
     let both = pr_body(report)
     assert both.contains("for the whole test command. It failed with both compilers, so new failures may be hidden")
     assert !both.contains("SECRET") && !both.contains("OTHER")
+}
+
+test "report: no baseline is said once, in a code block" {
+    let message = "blood pkg fetch with Blood 0.0.25 failed: package.lock: `image` exceeds its package.blood edge: the ref pin (expected refs/tags/v0.0.25 for toolchain 0.0.25; run blood pkg update)"
+    let report = report_sample(.NeedsWork)
+    assert !pr_body(report).contains("No baseline")
+    report.no_baseline = message.clone()
+    let body = pr_body(report)
+    let section = "\n\n### No baseline\n\nBlood 0.0.25 stopped before it reached the project's code, so failures after the upgrade are not judged:\n\n```text\n$message\n```\n\n"
+    assert body.contains(section)
+    assert body.split("### No baseline").len() == 2
+}
+
+test "report: without a baseline nothing failed with both compilers" {
+    let report = report_sample(.NeedsWork)
+    for command in ["check", "test"] {
+        report.commands.push(report_command(.Before, command, "exited", .Some(1), ""))
+        report.commands.push(report_command(.After, command, "exited", .Some(1), ""))
+    }
+    report.comparisons.push(ComparisonReport { command: "check", method: .WholeCommand, note: "" })
+    report.comparisons.push(ComparisonReport { command: "test", method: .WholeCommand, note: "x" })
+    let with = pr_body(report)
+    assert with.contains("blood check failed with both compilers")
+    assert with.contains("It failed with both compilers")
+    report.no_baseline = "stopped"
+    let without = pr_body(report)
+    assert !without.contains("with both compilers")
+    assert without.contains("for the whole test command.")
 }
 
 test "report: a held pin claims no reason" {
@@ -257,6 +286,7 @@ test "report: needs work shows every section in order" {
         "**This needs work before merging.**",
         "| blood check | passed | not run |",
         "| blood test | not run | failed (exit 1) |",
+        "### No baseline\n\nBlood 0.0.25 stopped before",
         "### The pin is not on 0.0.26",
         "### New failures (2)\n\n```text\noops\n  oops\nblood oops\n  oops\n```",
         "### Not judged (1)\n\nThese did not finish",
