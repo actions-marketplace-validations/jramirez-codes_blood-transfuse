@@ -45,21 +45,26 @@ pub fn stale_lock(fetch: Ran) -> bool {
 /// Whether `line` is the whole refusal of one entry of package.lock for its ref pin and nothing else.
 priv fn baseline_ref_pin(line: str) -> bool {
     let parts = line.split("`")
-    parts.len() == 3 && parts[0] == "package.lock: " && parts[1] != ""
+    parts.len() == 3 && baseline_from_root(parts[0]) == "package.lock: " && parts[1] != ""
         && parts[2].starts_with(" exceeds its package.blood edge: the ref pin (expected refs/tags/")
         && parts[2].ends_with("; run blood pkg update)")
 }
 
-/// In a member of a workspace the lock file belongs to a folder above, such as `../package.lock`.
+/// `path` without each leading `../`: in a member of a workspace the lock file belongs to a folder above,
+/// such as `../package.lock`.
+priv fn baseline_from_root(path: str) -> str {
+    let start: u64 = 0
+    while path[start..path.len()].starts_with("../") {
+        start += 3
+    }
+    path[start..path.len()].clone()
+}
+
 priv fn baseline_no_lock(line: str) -> bool {
     if !line.starts_with(BASELINE_MISSING) {
         return false
     }
-    let start = BASELINE_MISSING.len()
-    while line[start..line.len()].starts_with("../") {
-        start += 3
-    }
-    line[start..line.len()] == "package.lock"
+    baseline_from_root(line[BASELINE_MISSING.len()..line.len()]) == "package.lock"
 }
 
 /// The line that shows that a failed `check` or `test` stopped at loading packages, before the code.

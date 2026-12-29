@@ -271,3 +271,21 @@ test "packages: renewing the lock file shares the time of the first fetch" {
         }
     }
 }
+
+test "packages: a member of a workspace gets the lock file of its root renewed" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "app", PACKAGE)?
+        put(std.path.join(b.repo, "workspace.blood"), "Workspace { members: [\"app\"] }\n", 420)?
+        put(std.path.join(b.repo, "package.lock"), "stale\n", 420)?
+        commit_all(b)
+        let script = STALE_LOCK.replace("MESSAGE", "../$WRONG_LOCK").replace("> package.lock", "> ../package.lock").replace("renewed package.lock", "renewed ../package.lock")
+        packages_first(b, "0.0.9", script)?
+        on(b, "0.0.10", "pkg", "[ \"$$(cat ../package.lock)\" = stale ] || exit 9")?
+        let report = run_upgrade(b.options)?
+        assert report.lock_renewed && report.no_baseline == "" && report.status == .Clean
+        assert calls(b, "0.0.9") == "pkg fetch\npkg update\npkg fetch\ncheck\n--json test\n"
+        assert !result(b, "changes.patch")?.contains("package.lock")
+    }
+}

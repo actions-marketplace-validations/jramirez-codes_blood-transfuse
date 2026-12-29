@@ -60,7 +60,12 @@ test "baseline: only a ref pin beyond its edge is a stale lock" {
     let second = BASELINE_PIN.replace("`image`", "`csv`")
     assert stale_lock(judge_exit(1, "", "pkg: $BASELINE_PIN\n"))
     assert stale_lock(judge_exit(1, "", "pkg: $BASELINE_PIN\npkg: $second\n"))
+    // A member of a workspace names the lock file of the workspace's root.
+    for up in ["../", "../../"] {
+        assert stale_lock(judge_exit(1, "", "pkg: $up$BASELINE_PIN\n"))
+    }
     for errors in [
+        "pkg: ..$BASELINE_PIN", "pkg: /$BASELINE_PIN", "pkg: ../a/$BASELINE_PIN",
         "", "pkg: $BASELINE_RECEIPT", "pkg: $BASELINE_ARROW", "pkg: manifest missing: package.lock",
         "pkg: $BASELINE_PIN\npkg: no network", "error: no network\npkg: $BASELINE_PIN", "note: $BASELINE_PIN",
         "pkg: ${BASELINE_PIN.replace("the ref pin", "caps, the ref pin")}",

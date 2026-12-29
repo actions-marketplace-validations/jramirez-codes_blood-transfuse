@@ -93,6 +93,9 @@ pub fn parse_report(text: str) -> Report fails { EngineError } {
     } else {
         if from >= to { fail results_unusable("`from` is not older than `to`") }
         results_check_commands(report.commands)?
+        if !report.commands[0].ok && why == "" && !report.lock_renewed {
+            fail results_unusable("the first fetch failed, but it says neither that there is no baseline nor that package.lock was renewed")
+        }
         if report.lock_renewed && (report.commands[0].ok || report.commands[0].outcome != "exited") {
             fail results_unusable("it says that package.lock was renewed, but the first fetch does not call for it")
         }

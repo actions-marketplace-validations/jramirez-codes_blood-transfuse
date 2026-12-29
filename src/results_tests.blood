@@ -200,6 +200,13 @@ test "results: a renewed package.lock needs a first fetch that failed" {
     report.commands[0].ok = false
     report.commands[0].exit_code = .Some(1)
     assert results_test_refused(report) == ""
+    // Without the field, the pull request text would not say it.
+    report.lock_renewed = false
+    assert results_test_refused(report) == "report.json is not usable: the first fetch failed, but it says neither that there is no baseline nor that package.lock was renewed"
+    report.no_baseline = "x"
+    assert results_test_refused(report) == ""
+    report.no_baseline = ""
+    report.lock_renewed = true
     report.commands[0].outcome = "timed_out"
     report.commands[0].exit_code = .None
     assert results_test_refused(report) == wrong
