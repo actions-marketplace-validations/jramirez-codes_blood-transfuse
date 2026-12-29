@@ -74,6 +74,7 @@ priv fn inspect_patch(checkout: Checkout, env: Vec<str>, work: str, patch: str) 
     let _ = git(root, own, ["read-tree", "HEAD"])?
     let _ = git(root, own, ["add", "--all"])?
     let start = git_word(root, own, ["write-tree"])?
+    check_entries(git(root, own, ["apply", "--numstat", "-z", "--", patch.clone()])?)?
     let _ = git(root, own, ["apply", "--cached", "--whitespace=nowarn", "--", patch.clone()])?
     check_changes(changed_files(root, own, start)?, checkout.prefix)?
 }
@@ -167,15 +168,19 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
     if job.ref != "refs/heads/$base" {
         fail UsageError { message: "publish only works in a run on the default branch $base, not on ${job.ref}" }
     }
-    // Else a merged upgrade would be opened again, and an old run could undo a newer one.
-    if read_default_tip(github)? != head {
-        return "The branch $base has moved on since this run started, so its results are out of date and nothing is published. Start a new run, or wait for the next one."
-    }
     let upgrade = Upgrade { from: report.from.clone(), to: report.to.clone() }
     let title = upgrade_title(upgrade)
     let needs_work = report.status != .Clean
     let pulls = read_pulls(github, BOT_BRANCH, base)?
     let branch = read_bot_branch(github, BOT_BRANCH, head)?
+    // Else a merged upgrade would be opened again, and an old run could undo a newer one. This comes
+    // after the pull requests, so that one that is merged meanwhile shows here.
+    if read_default_tip(github)? != head {
+        return "The branch $base has moved on since this run started, so its results are out of date and nothing is published. Start a new run, or wait for the next one."
+    }
+    if newer_pull(pulls, upgrade.to) is .Some(number) {
+        return "Pull request #$number is for a newer version than Blood ${upgrade.to}, so these results are out of date and nothing is published. Start a new run, or wait for the next one."
+    }
     let old = if branch is .Some(b) { b.sha.clone() } else { "" }
     let plan = plan_pull(pulls, if old == "" { .None } else { .Some(old.clone()) }, upgrade)
     if plan is .Declined(number) {
@@ -202,32 +207,42 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
     } else {
         git_word(root, own, ["commit-tree", "--no-gpg-sign", "-p", head.clone(), "-m", title.clone(), tree.clone()])?
     }
+    let status = if needs_work { "needs_work" } else { "clean" }
     let body = pr_body(report)
-    let done = "$body\n\n${marker_line(Marker { from: upgrade.from.clone(), to: upgrade.to.clone(), commit: new.clone() })}"
+    let done = marked(body, upgrade, status, new)
+    // As long as this names no commit, the next run finishes what fails here.
+    let unfinished = marked(body, upgrade, status, "unfinished")
     if plan is .Update(pull) {
+        let known = find_marker(pull.body)
         // Without news it stays as people left it. No marker means that someone rewrote the text.
-        if same && ((find_marker(pull.body) is .None) || pull.body.contains(" commit=$new -->")) {
-            return "Pull request #${pull.number} is up to date already."
+        let stale = if known is .Some(marker) { marker.commit != new || marker.status != status } else { false }
+        let news = !same || stale
+        if !news { return "Pull request #${pull.number} is up to date already." }
+        // Before the push, so that nobody merges the new commit as a ready one.
+        let drafted: Drafted = if needs_work && !pull.draft { make_draft(github, pull.number)? } else { .Done }
+        if !same {
+            if known.is_none() { write_pull(github, pull.number, title, unfinished)? }
+            push_bot_branch(checkout, env, job, new, old)?
         }
-        let note = ""
-        if needs_work && !pull.draft {
-            // Before the push, so that nobody merges the new commit as a ready one.
-            note = try { set_draft(github, pull.number, true)?; "" } catch { EngineError { message } => message }
-        }
-        if !same { push_bot_branch(checkout, env, job, new, old)? }
         if !needs_work && pull.draft {
-            // Until it's ready, the text names no commit, so the next run finishes what fails here.
-            let part = marker_line(Marker { from: upgrade.from.clone(), to: upgrade.to.clone(), commit: "unfinished" })
-            write_pull(github, pull.number, title, "$body\n\n$part")?
-            set_draft(github, pull.number, false)?
+            write_pull(github, pull.number, title, unfinished)?
+            mark_ready(github, pull.number)?
+        }
+        if drafted is .Refused(why) {
+            write_pull(github, pull.number, title, unfinished)?
+            return "Updated pull request #${pull.number}. It needs work, but it is not a draft, and the next run tries that again: $why"
         }
         write_pull(github, pull.number, title, done)?
-        if note != "" { return "Updated pull request #${pull.number}. It needs work, but it is not a draft: $note" }
-        return "Updated pull request #${pull.number}. ${state_line(needs_work, needs_work)}"
+        return "Updated pull request #${pull.number}. ${state_line(needs_work, drafted == .Done)}"
     }
     if !same { push_bot_branch(checkout, env, job, new, old)? }
     let made = create_pull(github, BOT_BRANCH, base, PullText { title, body: done, draft: needs_work })?
     "Opened pull request #${made.number}. ${state_line(needs_work, made.draft)}"
+}
+
+priv fn marked(body: str, upgrade: Upgrade, status: str, commit: str) -> str {
+    let marker = Marker { from: upgrade.from.clone(), to: upgrade.to.clone(), status: status.clone(), commit: commit.clone() }
+    "$body\n\n${marker_line(marker)}"
 }
 
 priv fn state_line(needs_work: bool, draft: bool) -> str {

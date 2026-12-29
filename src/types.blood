@@ -97,7 +97,7 @@ pub struct CommandReport {
     pub outcome: str
     pub exit_code: Option<u64>
     /// It did its job. Also true for a `lint --fix` that only left warnings, and for a `test` that
-    /// found no tests.
+    /// found no tests, or a `pkg fetch` without a package.lock.
     pub ok: bool
     pub duration_ms: u64
     /// Shortened, and written by the project's own code and tools: untrusted.

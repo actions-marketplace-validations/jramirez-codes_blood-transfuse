@@ -23,9 +23,10 @@ the official migrations, tests the project before and after, and shows which fai
 </p>
 
 1. **Spot.** Compares your `toolchain:` pin with the latest Blood release. If they match, it stops.
-2. **Baseline.** Runs `blood check` and `blood test` on the version you use now.
-3. **Upgrade.** Runs `blood pkg update`, `blood rewrite --to` and `blood lint --fix` with the new version.
-4. **Compare.** Checks and tests again, then sorts failures into new, already there, fixed and not judged.
+2. **Baseline.** Runs `blood pkg fetch`, `blood check` and `blood test` on the version you use now.
+3. **Upgrade.** Runs `blood pkg update`, `blood pkg fetch`, `blood rewrite --to` and `blood lint --fix` with the new version.
+4. **Compare.** Checks and tests again, then sorts failures into new, already there, fixed and not judged. If the old
+   version could not load the packages, nothing can be compared: failures are not judged, and the results say why.
 5. **PR.** Opens one pull request with the changes and what is left to do by hand.
 
 It works on a copy, so your checkout is never changed. It never merges anything.
@@ -44,7 +45,7 @@ An independent community project, not part of Blood. Written in Blood, much of i
 
 When there is a newer Blood version, it pushes the branch `blood-transfuse/upgrade` and opens one pull request, or updates
 the open one. The pull request is a draft while something needs work. The full results are in the run's artifacts. As long as
-neither the upgrade nor your default branch changes, it leaves the pull request as you left it.
+neither the upgrade, its result nor your default branch changes, it leaves the pull request as you left it.
 
 - **To refuse an upgrade**, close its pull request and keep the branch. The next Blood version gets a new pull request.
 - **To get a new pull request** for the same version, delete the branch `blood-transfuse/upgrade`. The next run starts over.
@@ -92,12 +93,13 @@ An upgrade runs up to 9 `blood` commands, each with this limit. With a higher `t
 - Linux runners on x86_64 or arm64 with Ubuntu 24.04 or newer.
 - If someone else adds commits to `blood-transfuse/upgrade`, it leaves the branch alone. Merge the pull request or delete the
   branch to get the next one.
-- If your default branch changes during a run, that run publishes nothing. The next one does.
+- If your default branch changes during a run, that run publishes nothing. The next one does. Old results also publish
+  nothing once there is a pull request for a newer Blood version.
 - Private repositories on GitHub's free plan have no drafts. There the pull request only says that it needs work.
 - Without changes there is no pull request, even when something needs work: the run's results say what.
 - An open pull request stays as it is when the project is already up to date or the new patch is empty.
 - It refuses patches with a file name that isn't UTF-8 or has a backslash or a control character, with more than 10,000 files,
-  or with binary files that unpack to more than 256 MiB.
+  or with binary changes that unpack to more than 256 MiB, where the old and the new version of a file both count.
 - In public repositories, GitHub switches off scheduled workflows after 60 days without activity. You can turn them on again
   under **Actions**.
 - It never merges, and never pushes to another branch.

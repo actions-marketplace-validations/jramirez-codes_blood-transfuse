@@ -148,13 +148,32 @@ pub fn plan_pull(pulls: Vec<Pull>, tip: Option<str>, upgrade: Upgrade) -> PullPl
     }
     let .Some(last) = pulls.get_cloned(0) else { return .Create }
     // GitHub also closes a pull request when its branch is deleted. That asks for a new one.
-    if last.merged || tip.is_none() { return .Create }
-    let same = if find_marker(last.body) is .Some(marker) {
-        marker.from == upgrade.from && marker.to == upgrade.to
-    } else {
-        last.title == upgrade_title(upgrade)
+    if last.merged { return .Create }
+    // The branch is there again when a run could push it, but not open the pull request.
+    if tip != .Some(last.head.clone()) { return .Create }
+    if upgrade_of(last) == .Some(upgrade.clone()) { .Declined(last.number) } else { .Create }
+}
+
+/// What the bot opened a pull request for, as far as people left that readable.
+priv fn upgrade_of(pull: Pull) -> Option<Upgrade> {
+    if find_marker(pull.body) is .Some(marker) { return .Some(Upgrade { from: marker.from.clone(), to: marker.to.clone() }) }
+    let words = pull.title.split(" ")
+    if words.len() != 6 { return .None }
+    let upgrade = Upgrade { from: words[3].clone(), to: words[5].clone() }
+    if upgrade_title(upgrade) == pull.title { .Some(upgrade) } else { .None }
+}
+
+/// The newest pull request, or an open one, if it is for a newer Blood version than `to`: then results
+/// for `to` are old ones.
+pub fn newer_pull(pulls: Vec<Pull>, to: str) -> Option<u64> {
+    let .Some(ours) = parse_version(to) else { return .None }
+    for i in 0..pulls.len() {
+        if i > 0 && pulls[i].state != "open" { continue }
+        let .Some(upgrade) = upgrade_of(pulls[i]) else { continue }
+        let .Some(theirs) = parse_version(upgrade.to) else { continue }
+        if theirs > ours { return .Some(pulls[i].number) }
     }
-    if same { .Declined(last.number) } else { .Create }
+    .None
 }
 
 /// Whether all that is on the branch at `tip` went into the default branch with the last pull
@@ -178,19 +197,21 @@ pub fn upgrade_title(upgrade: Upgrade) -> str {
     "Upgrade Blood from ${upgrade.from} to ${upgrade.to}"
 }
 
-/// An invisible last line in the text of a pull request. It names the commit that the title, the text
-/// and the draft state are about.
+/// An invisible last line in the text of a pull request. It names the result and the commit that the
+/// title, the text and the draft state are about.
 @derive(Eq, Show)
 pub struct Marker {
     pub from: str
     pub to: str
+    /// `clean` or `needs_work`.
+    pub status: str
     pub commit: str
 }
 
 const MARKER_START: str = "<!-- blood-transfuse "
 
 pub fn marker_line(marker: Marker) -> str {
-    "${MARKER_START}from=${marker.from} to=${marker.to} commit=${marker.commit} -->"
+    "${MARKER_START}from=${marker.from} to=${marker.to} status=${marker.status} commit=${marker.commit} -->"
 }
 
 /// The last marker in `body`: text of the project stands before the bot's own.
@@ -199,12 +220,14 @@ pub fn find_marker(body: str) -> Option<Marker> {
     if parts.len() < 2 { return .None }
     let rest = parts[parts.len() - 1].clone()
     let words = rest.split(" ")
-    if words.len() < 4 || !words[3].starts_with("-->") { return .None }
-    if !words[0].starts_with("from=") || !words[1].starts_with("to=") || !words[2].starts_with("commit=") { return .None }
+    if words.len() < 5 || !words[4].starts_with("-->") { return .None }
+    if !words[0].starts_with("from=") || !words[1].starts_with("to=") { return .None }
+    if !words[2].starts_with("status=") || !words[3].starts_with("commit=") { return .None }
     .Some(Marker {
         from: words[0].replace("from=", ""),
         to: words[1].replace("to=", ""),
-        commit: words[2].replace("commit=", ""),
+        status: words[2].replace("status=", ""),
+        commit: words[3].replace("commit=", ""),
     })
 }
 
@@ -253,12 +276,32 @@ pub fn write_pull(github: Github, number: u64, title: str, body: str) needs { Ru
     ])?
 }
 
-/// Makes a pull request a draft, or ready for review.
-pub fn set_draft(github: Github, number: u64, draft: bool) needs { Runner } fails { EngineError } {
-    let words: Vec<str> = ["pr", "ready", "$number", "--repo", github.repo.clone()]
-    if draft { words.push("--undo") }
-    let what = if draft { "turn pull request #$number into a draft" } else { "mark pull request #$number ready for review" }
-    let _ = gh_text(github, what, words)?
+pub fn mark_ready(github: Github, number: u64) needs { Runner } fails { EngineError } {
+    let _ = gh_text(github, "mark pull request #$number ready for review", ["pr", "ready", "$number", "--repo", github.repo.clone()])?
+}
+
+@derive(Eq, Show)
+pub enum Drafted {
+    Done
+    /// The repository has no drafts.
+    Unsupported
+    /// GitHub said no, for a reason that may pass or not.
+    Refused { why: str }
+}
+
+/// Turns a pull request into a draft. Fails when GitHub gave no answer to that at all.
+pub fn make_draft(github: Github, number: u64) -> Drafted needs { Runner } fails { EngineError } {
+    let what = "turn pull request #$number into a draft"
+    let ran = gh_run(github, ["pr", "ready", "$number", "--repo", github.repo.clone(), "--undo"])
+    if ran.outcome == .Exited(0) { return .Done }
+    let why = gh_problem(github, ran)
+    // `gh` starts GitHub's own answers with this. What it answers without drafts isn't documented, so
+    // other words than those for a new pull request give `Refused`.
+    if why.starts_with("GraphQL: ") && !why.contains("rate limit") {
+        if why.contains("Draft pull requests are not supported") { return .Unsupported }
+        return .Refused("could not $what: $why")
+    }
+    fail EngineError { message: "could not $what: $why" }
 }
 
 /// One entry of GitHub's list of matching refs.

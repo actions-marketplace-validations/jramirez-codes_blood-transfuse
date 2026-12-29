@@ -89,8 +89,12 @@ priv fn create_error(github: Github, text: PullText) -> str needs { Runner, std.
     } catch { EngineError { message } => message }
 }
 
-priv fn draft_error(github: Github, draft: bool) -> str needs { Runner } {
-    try { set_draft(github, 9, draft)?; "" } catch { EngineError { message } => message }
+priv fn ready_error(github: Github) -> str needs { Runner } {
+    try { mark_ready(github, 9)?; "" } catch { EngineError { message } => message }
+}
+
+priv fn drafted(github: Github) -> str needs { Runner } {
+    try { "${make_draft(github, 9)?}" } catch { EngineError { message } => message }
 }
 
 priv fn tip_error(github: Github) -> str needs { Runner } {
@@ -208,16 +212,17 @@ test "github: what to do about the pull request" {
     assert plan_pull([open.clone()], tip, upgrade) == .Update(open.clone())
     assert plan_pull([closed.clone(), open.clone()], tip, upgrade) == .Update(open.clone())
     assert plan_pull([closed.clone()], tip, upgrade) == .Declined(5)
-    // Its branch was deleted: that asks for a new one.
+    // Its branch was deleted: that asks for a new one, also when a run already pushed it again.
     assert plan_pull([closed.clone()], .None, upgrade) == .Create
+    assert plan_pull([closed.clone()], .Some(HEAD), upgrade) == .Create
     assert plan_pull([pull(5, "closed", false, "other", repo)], tip, upgrade) == .Create
     assert plan_pull([pull(6, "closed", true, title, repo), closed.clone()], tip, upgrade) == .Create
     // The marker counts more than a title that anyone can edit.
     let renamed = pull(5, "closed", false, "other", repo)
-    renamed.body = marker_line(Marker { from: "0.0.9", to: "0.0.10", commit: SHA })
+    renamed.body = marker_line(Marker { from: "0.0.9", to: "0.0.10", status: "clean", commit: SHA })
     assert plan_pull([renamed.clone()], tip, upgrade) == .Declined(5)
     renamed.title = title.clone()
-    renamed.body = marker_line(Marker { from: "0.0.8", to: "0.0.9", commit: SHA })
+    renamed.body = marker_line(Marker { from: "0.0.8", to: "0.0.9", status: "clean", commit: SHA })
     assert plan_pull([renamed.clone()], tip, upgrade) == .Create
 }
 
@@ -240,14 +245,33 @@ test "github: a branch is merged when the last pull request took all of it" {
     assert !is_merged([merged.clone(), pull(4, "open", false, "t", "Owner/name")], SHA)
 }
 
+test "github: a pull request for a newer version than the results" {
+    let repo = "Owner/name"
+    let newer = pull(5, "closed", false, "Upgrade Blood from 0.0.9 to 0.0.11", repo)
+    let older = pull(4, "closed", false, "Upgrade Blood from 0.0.8 to 0.0.9", repo)
+    assert newer_pull([newer.clone(), older.clone()], "0.0.10") == .Some(5)
+    assert newer_pull([newer.clone()], "0.0.11") == .None
+    // Only the last one counts, and an open one.
+    assert newer_pull([older.clone(), newer.clone()], "0.0.10") == .None
+    newer.state = "open"
+    assert newer_pull([older.clone(), newer.clone()], "0.0.10") == .Some(5)
+    // The marker counts more than the title, and other words say nothing.
+    newer.body = marker_line(Marker { from: "0.0.9", to: "0.0.10", status: "clean", commit: SHA })
+    assert newer_pull([newer.clone()], "0.0.10") == .None
+    for title in ["", "Upgrade Blood from 0.0.9 to me", "Upgrade Rust from 0.0.9 to 0.0.11"] {
+        assert newer_pull([pull(5, "open", false, title, repo)], "0.0.10") == .None
+    }
+    assert newer_pull([], "0.0.10") == .None
+}
+
 test "github: the marker in a pull request's text" {
-    let marker = Marker { from: "0.0.9", to: "0.0.10", commit: SHA }
+    let marker = Marker { from: "0.0.9", to: "0.0.10", status: "clean", commit: SHA }
     let line = marker_line(marker)
     assert find_marker("text\n\n$line") == .Some(marker.clone())
     assert find_marker("text\r\n$line\r\nmore") == .Some(marker.clone())
     // Text of the project comes first, so the last one is the bot's.
-    assert find_marker("<!-- blood-transfuse from=1 to=2 commit=3 -->\n$line") == .Some(marker.clone())
-    for bad in ["", "text", "<!-- blood-transfuse ", "<!-- blood-transfuse from=1 to=2 -->", "<!-- blood-transfuse to=1 from=2 commit=3 -->"] {
+    assert find_marker("<!-- blood-transfuse from=1 to=2 status=clean commit=3 -->\n$line") == .Some(marker.clone())
+    for bad in ["", "text", "<!-- blood-transfuse ", "<!-- blood-transfuse from=1 to=2 -->", "<!-- blood-transfuse from=1 to=2 commit=3 -->", "<!-- blood-transfuse to=1 from=2 status=clean commit=3 -->"] {
         assert find_marker(bad) is .None
     }
 }
@@ -356,12 +380,19 @@ test "github: ready and draft, and both failing" {
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
         refuse(dir, 2, "no\n")?
-        refuse(dir, 3, "no\n")?
+        refuse(dir, 3, "GraphQL: Draft pull requests are not supported in this repository. (convertPullRequestToDraft)\n")?
+        refuse(dir, 4, "GraphQL: Something else (convertPullRequestToDraft)\n")?
+        refuse(dir, 5, "GraphQL: API rate limit exceeded\n")?
+        refuse(dir, 6, "HTTP 500: draft (https://api.github.com/graphql)\n")?
         provide { Runner.FakeGh(dir.clone()) } {
-            assert draft_error(github(dir), false) == ""
-            assert draft_error(github(dir), true) == ""
-            assert draft_error(github(dir), false) == "could not mark pull request #9 ready for review: no"
-            assert draft_error(github(dir), true) == "could not turn pull request #9 into a draft: no"
+            assert ready_error(github(dir)) == ""
+            assert make_draft(github(dir), 9)? == .Done
+            assert ready_error(github(dir)) == "could not mark pull request #9 ready for review: no"
+            assert make_draft(github(dir), 9)? == .Unsupported
+            assert make_draft(github(dir), 9)? is .Refused(_)
+            for why in ["GraphQL: API rate limit exceeded", "HTTP 500: draft (https://api.github.com/graphql)"] {
+                assert drafted(github(dir)) == "could not turn pull request #9 into a draft: $why"
+            }
         }
         assert seen(dir, "argv-0") == "gh\npr\nready\n9\n--repo\nOwner/name"
         assert seen(dir, "argv-1") == "gh\npr\nready\n9\n--repo\nOwner/name\n--undo"

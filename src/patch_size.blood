@@ -19,6 +19,26 @@ pub fn check_patch_size(patch: [u8]) fails { EngineError } {
     if size.unpacked > MAX_UNPACKED { fail results_refused("its binary files unpack to more than $MAX_UNPACKED bytes") }
 }
 
+/// Refuses a second entry for a file: Git would hold all of the file again for each. `raw` is what
+/// `git apply --numstat -z` prints, which only reads the patch.
+pub fn check_entries(raw: [u8]) fails { EngineError } {
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail results_refused("it changes a file whose name is not UTF-8")
+    }
+    let names: Vec<str> = []
+    for entry in text.split("\0") {
+        if entry == "" { continue }
+        // Two counts and the name. A name with a tab is refused anyway.
+        let parts = entry.split("\t")
+        if parts.len() != 3 { fail results_refused("${results_show(entry, 300)} is not a safe file name") }
+        names.push(parts[2].clone())
+    }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i] == names[i - 1] { fail results_refused("${results_show(names[i], 300)} is in it more than once") }
+    }
+}
+
 /// Counts what `patch` declares. Text that only looks like a header counts too: that's the safe side.
 pub fn measure_patch(patch: [u8]) -> PatchSize fails { EngineError } {
     let size = PatchSize { files: 0, unpacked: 0 }
@@ -38,6 +58,8 @@ pub fn measure_patch(patch: [u8]) -> PatchSize fails { EngineError } {
             headed = false
         }
         old_name = has_start(line, "--- ")
+        // The engine never writes these, and they don't say how big the file is.
+        if has_start(line, "copy ") || has_start(line, "rename ") { fail results_refused("it copies or renames a file") }
         if has_start(line, "literal ") {
             size.unpacked = add_size(size.unpacked, declared_size(line["literal ".len()..])?)
         } else if has_start(line, "delta ") {

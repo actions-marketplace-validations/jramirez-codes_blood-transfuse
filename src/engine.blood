@@ -79,7 +79,8 @@ priv fn command_report(f: Finished) -> CommandReport {
         outcome: outcome_name(f.ran.outcome),
         exit_code: if f.ran.outcome is .Exited(code) { .Some(code) } else { .None },
         ok: f.ran.outcome == .Exited(0) || f.command == "test" && has_no_tests(f.ran)
-            || f.command == "lint --fix" && lint_left_warnings(f.ran),
+            || f.command == "lint --fix" && lint_left_warnings(f.ran)
+            || f.command == "pkg fetch" && nothing_to_fetch(f.ran),
         duration_ms: f.ran.duration_ms,
         output: shorten(output_text(f), MAX_OUTPUT),
     }
@@ -184,6 +185,8 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     let old = ensure_toolchain(toolchains, from)?
     let new = ensure_toolchain(toolchains, to)?
 
+    // Every copy has an empty HOME, and without the packages `check` and `test` stop before the code.
+    let fetch_before = blood(lab, .Before, old, report.from, "pkg fetch", ["pkg", "fetch"])
     let check_before = blood(lab, .Before, old, report.from, "check", ["check"])
     let test_before = blood(lab, .Before, old, report.from, "test", ["--json", "test"])
 
@@ -192,6 +195,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     let lab = new_lab(base, std.path.join(work, "after"), checkout.prefix, options.timeout_s)?
     let start = read_start(base, lab.copy)?
     let update = blood(lab, .Upgrade, new, report.to, "pkg update", ["pkg", "update"])
+    let fetch = blood(lab, .Upgrade, new, report.to, "pkg fetch", ["pkg", "fetch"])
     let rewrite = blood(lab, .Upgrade, new, report.to, "rewrite", [
         "--json", "rewrite", "--to", report.to.clone(), "--from", report.from.clone(), "--apply", "--allow-dirty",
     ])
@@ -215,7 +219,14 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     let check_after = blood(lab, .After, new, report.to, "check", ["check"])
     let test_after = blood(lab, .After, new, report.to, "test", ["--json", "test"])
 
-    for c in [compare_whole("check", check_before.ran, check_after.ran, ""), compare_tests(test_before.ran, test_after.ran)] {
+    let compared = if no_baseline(report.from, fetch_before.ran, check_before.ran, test_before.ran) is .Some(why) {
+        report.no_baseline = why.clone()
+        let unseen = Ran { outcome: .CouldNotRun(why.clone()) }
+        [compare_whole("check", unseen, check_after.ran, ""), compare_tests(unseen, test_after.ran)]
+    } else {
+        [compare_whole("check", check_before.ran, check_after.ran, ""), compare_tests(test_before.ran, test_after.ran)]
+    }
+    for c in compared {
         report.comparisons.push(ComparisonReport { command: c.command.clone(), method: c.method, note: c.note.clone() })
         add_failures(mut report.failures, c.failures)
     }
@@ -229,7 +240,10 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     }
     for item in changes.left_out { report.manual_work.push(item.clone()) }
     report.lint_unapplied = lint_unapplied(lint.ran)
-    for f in [move check_before, move test_before, move update, move rewrite, move lint, move check_after, move test_after] {
+    for f in [
+        move fetch_before, move check_before, move test_before, move update, move fetch, move rewrite, move lint,
+        move check_after, move test_after,
+    ] {
         report.commands.push(command_report(f))
     }
     report.status = status_of(report.commands, report.failures, report.pin_held, report.manual_work.len())

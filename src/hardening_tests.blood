@@ -65,7 +65,7 @@ test "copy: a manifest that is gone after the upgrade is reported" {
             on(b, "0.0.10", "lint", script)?
             let report = run_upgrade(b.options)?
             assert report.pin_held && report.status == .NeedsWork
-            assert report.commands.len() == 7
+            assert report.commands.len() == 9
             assert report.manual_work.len() == 1
             assert report.manual_work[0].message.starts_with("the pin could not be read after the upgrade: ")
         }
@@ -166,7 +166,7 @@ test "engine: lint that failed isn't taken for warnings" {
         let b = bench(t.path(), "", PACKAGE)?
         on(b, "0.0.10", "lint", r#"echo '{"stage":"load","ok":false,"diagnostics":["[load] rejected"]}'; exit 1"#)?
         let report = run_upgrade(b.options)?
-        assert report.status == .NeedsWork && !report.commands[4].ok
+        assert report.status == .NeedsWork && !report.commands[6].ok
         assert result(b, "pr_body.md")?.contains("### Upgrade steps that failed")
 
         on(b, "0.0.10", "lint", r#"echo '{"schema_version":1,"count":1,"errors":0,"warnings":1,"advice":0,"findings":[{"rule":"r","fixable":false}]}'; exit 1"#)?
@@ -309,7 +309,7 @@ git -C full -c user.name=t -c user.email=t@example.com commit --quiet -m x
 git init --quiet empty; echo y > empty/f
 "#)?
         let report = run_upgrade(b.options)?
-        assert report.status == .NeedsWork && report.commands.len() == 7
+        assert report.status == .NeedsWork && report.commands.len() == 9
         assert report.manual_work.len() == 2
         assert report.manual_work[0].message.contains("not in the patch: ") && report.manual_work[0].message.contains("empty/")
         assert report.manual_work[1].path == "full"
@@ -327,7 +327,7 @@ test "copy: a patch that can't be read doesn't cost the report" {
         // The base is next to the folder of the copy.
         on(b, "0.0.10", "lint", "touch ../../base/.git/index.lock")?
         let report = run_upgrade(b.options)?
-        assert report.status == .NeedsWork && report.commands.len() == 7
+        assert report.status == .NeedsWork && report.commands.len() == 9
         assert report.manual_work.len() == 1
         assert report.manual_work[0].message.starts_with("the changes could not be read, so the patch is empty: ")
         assert result(b, "changes.patch")? == ""

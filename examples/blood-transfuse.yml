@@ -1,5 +1,5 @@
 # Copy to .github/workflows/blood-transfuse.yml
-# To pin a release, replace v0.1.0 in both places with its commit SHA
+# To pin a release, replace @v0.1.0 in both places with its commit SHA
 name: Blood upgrade
 on:
   schedule:
