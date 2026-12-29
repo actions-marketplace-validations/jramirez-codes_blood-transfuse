@@ -1,6 +1,5 @@
-# Upgrades this repository with the code in it. This is until the first release exists and this repository is
-# public, after which the copy in examples/ will do: the actions download the release without a login, and for a
-# private repository that gives a 404. The bot can't raise the Blood version in dev/Dockerfile
+# Upgrades this repository with the code in it, not with a release, so that each run also tests what is on main.
+# Other projects use the copy in examples/. The bot can't raise the Blood version in dev/Dockerfile
 name: Blood upgrade
 on:
   schedule:

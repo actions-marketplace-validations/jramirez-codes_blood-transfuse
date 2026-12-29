@@ -12,9 +12,8 @@
 **blood-transfuse** upgrades your [Blood](https://blood-lang.org) project when a new compiler version ships. It applies
 the official migrations, tests the project before and after, and shows which failures are new.
 
-> [!WARNING]
-> **Not ready to use yet.** The setup below only works once there is a release and this repository is public: the actions
-> download the program without a login.
+> [!NOTE]
+> **Early days.** Blood is pre-alpha and this is a first release. Read [what to expect](#what-to-expect) before you set it up.
 
 ## How it works
 
@@ -225,7 +224,7 @@ You need Docker. `dev/blood test` runs the tests with the pinned compiler. See [
 [SECURITY.md](SECURITY.md) to report a security problem.
 
 This repository upgrades itself with [its own workflow](.github/workflows/blood-transfuse.yml), which builds the program from
-the checkout until there is a release and this repository is public. The bot can raise the pin in `package.blood`, but not the version and the two
+the checkout, so that each run also tests the code on `main`. The bot can raise the pin in `package.blood`, but not the version and the two
 checksums in `dev/Dockerfile`: change those by hand in the same pull request, or CI still tests with the old compiler.
 
 A tag `v*` makes a release with binaries for both architectures. First raise the version in `package.blood`,
