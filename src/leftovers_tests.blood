@@ -1,0 +1,126 @@
+namespace transfuse
+
+const UNREAD: str = "Git could not read some folders or files, so changes in them are not in the patch: "
+const WRITTEN: str = "is a submodule, and files written into it are not in the patch"
+
+/// Records a submodule `name` and leaves its folder empty, as a clone without submodules does.
+priv fn add_submodule(b: Bench, name: str) needs { Runner, std.sys.Fs } fails { std.sys.IoError } {
+    let sha = bench_git(b.repo, ["rev-parse", "HEAD"]).trim().clone()
+    let _ = bench_git(b.repo, ["update-index", "--add", "--cacheinfo", "160000,$sha,$name"])
+    let _ = bench_git(b.repo, ["commit", "--quiet", "-m", "submodule"])
+    std.sys.Fs.make_dir_all(std.path.join(b.repo, name))?
+    assert bench_git(b.repo, ["status", "--porcelain"]) == ""
+}
+
+test "leftovers: only the lines that name something skipped count" {
+    let said = """
+        warning: in the working copy of 'a', CRLF will be replaced by LF
+        warning: could not open directory 'new/': Permission denied
+        warning: unable to access 'x/.gitignore': Permission denied
+        a/t: Permission denied
+        hint: no
+        """
+    assert unread_lines(said).len() == 3
+    assert unread_lines("warning: CRLF will be replaced by LF\n").is_empty()
+}
+
+test "leftovers: a new folder that can't be read is reported, the rest is in the patch" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("leftovers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "lint", "echo z > plain; mkdir new; echo x > new/f; chmod 000 new")?
+        let tmp = std.path.join(t.path(), "tmp")
+        std.sys.Fs.make_dir_all(tmp)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("TMPDIR", tmp)?) } {
+            let report = run_upgrade(b.options)?
+            assert report.status == .NeedsWork && report.manual_work.len() == 1
+            assert report.manual_work[0].path == ""
+            assert report.manual_work[0].message.starts_with(UNREAD)
+            assert report.manual_work[0].message.contains("new/")
+        }
+        assert std.sys.Fs.list(tmp)?.len() == 0
+        assert result(b, "changes.patch")?.contains("b/plain")
+        apply_patch(b)
+    }
+}
+
+test "leftovers: tracked files in a folder that can't be read are not deleted" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("leftovers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        put(std.path.join(b.repo, "a/t"), "kept\n", 420)?
+        commit_all(b)
+        on(b, "0.0.10", "lint", "echo z > plain; echo x > a/f; chmod 000 a")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork && report.manual_work.len() == 1
+        assert report.manual_work[0].message.contains("a/")
+        let patch = result(b, "changes.patch")?
+        assert patch.contains("b/plain") && !patch.contains("a/t")
+        apply_patch(b)
+        assert std.sys.Fs.read_text(std.path.join(b.repo, "a/t"))? == "kept\n"
+    }
+}
+
+test "leftovers: an ignored folder that can't be read and line end warnings are clean" {
+    provide { EngineTest } {
+        for script in ["mkdir ignored; echo x > ignored/f; chmod 000 ignored", "printf 'a\\r\\n' > new.txt"] {
+            let t = std.r#test.TempDir.with_prefix("leftovers")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let b = bench(t.path(), "", PACKAGE)?
+            put(std.path.join(b.repo, ".gitattributes"), "*.txt text\n", 420)?
+            commit_all(b)
+            on(b, "0.0.10", "lint", script)?
+            let report = run_upgrade(b.options)?
+            assert report.status == .Clean && report.manual_work.is_empty()
+        }
+    }
+}
+
+test "leftovers: files written into a submodule are reported" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("leftovers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        add_submodule(b, "sub")?
+        assert run_upgrade(b.options)?.status == .Clean
+
+        on(b, "0.0.10", "lint", "echo x > sub/f")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork && report.manual_work.len() == 1
+        assert report.manual_work[0].path == "sub" && report.manual_work[0].message == WRITTEN
+        assert !result(b, "changes.patch")?.contains("sub/f")
+        apply_patch(b)
+    }
+}
+
+test "leftovers: a submodule that becomes a repository is reported once" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("leftovers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        add_submodule(b, "sub")?
+        on(b, "0.0.10", "lint", r#"git init --quiet sub; echo x > sub/f; git -C sub add f
+git -C sub -c user.name=t -c user.email=t@example.com commit --quiet -m x
+"#)?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork && report.manual_work.len() == 1
+        assert report.manual_work[0].path == "sub"
+        assert report.manual_work[0].message.starts_with("is a Git repository of its own")
+    }
+}
+
+test "leftovers: a submodule outside the project's folder counts too" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("leftovers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "app", PACKAGE)?
+        add_submodule(b, "lib/sub")?
+        on(b, "0.0.10", "lint", "echo x > ../lib/sub/f")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork && report.manual_work.len() == 1
+        assert report.manual_work[0].path == "lib/sub" && report.manual_work[0].message == WRITTEN
+        apply_patch(b)
+    }
+}
