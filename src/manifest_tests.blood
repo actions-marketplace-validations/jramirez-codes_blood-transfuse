@@ -1,0 +1,203 @@
+namespace transfuse
+
+/// The edited manifest, or the reason for refusing in angle brackets.
+priv fn manifest_added(manifest: str, list: DepList, package: str, official: bool) -> str {
+    try { add_dep_entry(manifest, list, package, official)? } catch {
+        ManifestUnclear { reason } => "<$reason>",
+    }
+}
+
+priv fn manifest_dep_added(manifest: str) -> str {
+    manifest_added(manifest, .Deps, "new", false)
+}
+
+priv fn manifest_name_of(manifest: str) -> str {
+    match manifest_name(manifest) {
+        .Some(name) => "[$name]",
+        .None => "none",
+    }
+}
+
+const MANIFEST_UNREADABLE: str = "<it is not a Package block that can be read for certain>"
+
+test "manifest: one line with commas" {
+    assert manifest_dep_added(r#"Package { name: "a", deps: [Dep { name: "x" }, Dep { name: "y" }] }"#)
+        == r#"Package { name: "a", deps: [Dep { name: "x" }, Dep { name: "y" }, Dep { name: "new" }] }"#
+}
+
+test "manifest: one line with a trailing comma" {
+    assert manifest_dep_added(r#"Package { deps: [Dep { name: "x" },] }"#)
+        == r#"Package { deps: [Dep { name: "x" }, Dep { name: "new" },] }"#
+}
+
+test "manifest: an empty list" {
+    assert manifest_dep_added("Package { deps: [] }") == r#"Package { deps: [Dep { name: "new" }] }"#
+    assert manifest_dep_added("Package { deps: [ ] }") == r#"Package { deps: [Dep { name: "new" } ] }"#
+}
+
+test "manifest: a list with only a comment" {
+    assert manifest_dep_added("Package { deps: [ // none\n ] }")
+        == "Package { deps: [Dep { name: \"new\" } // none\n ] }"
+}
+
+test "manifest: a missing deps field on one line" {
+    assert manifest_dep_added(r#"Package { name: "a" }"#)
+        == r#"Package { name: "a", deps: [Dep { name: "new" }] }"#
+}
+
+test "manifest: a missing deps field in a file of many lines" {
+    assert manifest_dep_added("Package {\n    name: \"a\"\n    version: \"1\"\n}\n")
+        == "Package {\n    name: \"a\"\n    version: \"1\"\n    deps: [Dep { name: \"new\" }]\n}\n"
+    assert manifest_dep_added("Package {\n    name: \"a\",\n    version: \"1\",\n}\n")
+        == "Package {\n    name: \"a\",\n    version: \"1\",\n    deps: [Dep { name: \"new\" }],\n}\n"
+}
+
+test "manifest: one of the two lists is missing" {
+    assert manifest_added("Package {\n    deps: [Dep { name: \"x\" }]\n}\n", .TestDeps, "new", false)
+        == "Package {\n    deps: [Dep { name: \"x\" }]\n    test_deps: [Dep { name: \"new\" }]\n}\n"
+    assert manifest_dep_added("Package {\n    test_deps: [Dep { name: \"x\" }],\n}\n")
+        == "Package {\n    test_deps: [Dep { name: \"x\" }],\n    deps: [Dep { name: \"new\" }],\n}\n"
+}
+
+test "manifest: many lines without commas" {
+    assert manifest_dep_added("Package {\n    deps: [\n        Dep { name: \"x\" }\n        Dep { name: \"y\" }\n    ]\n}\n")
+        == "Package {\n    deps: [\n        Dep { name: \"x\" }\n        Dep { name: \"y\" }\n        Dep { name: \"new\" }\n    ]\n}\n"
+}
+
+test "manifest: many lines with commas and a trailing one" {
+    assert manifest_dep_added("Package {\n    deps: [\n        Dep { name: \"x\" },\n        Dep { name: \"y\" },\n    ]\n}\n")
+        == "Package {\n    deps: [\n        Dep { name: \"x\" },\n        Dep { name: \"y\" },\n        Dep { name: \"new\" },\n    ]\n}\n"
+}
+
+test "manifest: many lines with commas but no trailing one" {
+    assert manifest_dep_added("Package {\n    deps: [\n        Dep { name: \"x\" },\n        Dep { name: \"y\" }\n    ]\n}\n")
+        == "Package {\n    deps: [\n        Dep { name: \"x\" },\n        Dep { name: \"y\" },\n        Dep { name: \"new\" }\n    ]\n}\n"
+}
+
+test "manifest: the closing bracket on the last entry's line" {
+    assert manifest_dep_added("Package {\n    deps: [\n        Dep { name: \"x\" }]\n}\n")
+        == "Package {\n    deps: [\n        Dep { name: \"x\" }, Dep { name: \"new\" }]\n}\n"
+    assert manifest_dep_added("Package {\n    deps: [\n        Dep { name: \"x\" },]\n}\n")
+        == "Package {\n    deps: [\n        Dep { name: \"x\" }, Dep { name: \"new\" },]\n}\n"
+}
+
+test "manifest: comments stay next to their entries" {
+    let manifest = r#"Package {
+    deps: [
+        // ] } " Dep { name: "x" }
+        Dep { name: "x" }, // ] the first
+        // between
+        Dep { name: "y" } // } "
+        // before the end: Dep { name: "new" } ]
+    ]
+}
+"#
+    let expected = r#"Package {
+    deps: [
+        // ] } " Dep { name: "x" }
+        Dep { name: "x" }, // ] the first
+        // between
+        Dep { name: "y" }, // } "
+        Dep { name: "new" }
+        // before the end: Dep { name: "new" } ]
+    ]
+}
+"#
+    assert manifest_dep_added(manifest) == expected
+}
+
+test "manifest: CRLF line ends stay CRLF" {
+    assert manifest_dep_added("Package {\r\n    deps: [\r\n        Dep { name: \"x\" } // one\r\n    ]\r\n}\r\n")
+        == "Package {\r\n    deps: [\r\n        Dep { name: \"x\" } // one\r\n        Dep { name: \"new\" }\r\n    ]\r\n}\r\n"
+}
+
+test "manifest: tabs, no final newline and non-ASCII comments" {
+    assert manifest_dep_added("// café ✓\nPackage {\n\tdeps: [\n\t\tDep { name: \"x\" } // ünïcode\n\t]\n}")
+        == "// café ✓\nPackage {\n\tdeps: [\n\t\tDep { name: \"x\" } // ünïcode\n\t\tDep { name: \"new\" }\n\t]\n}"
+}
+
+test "manifest: other fields of entries stay as they are" {
+    let entries = r#"Dep { name: "x", source: .Blood, caps: [.Fs, .Net] }, Dep { name: "y", source: .Git { url: "https://x", tag: "v1" }, allow_ffi: true }"#
+    let added = r#", Dep { name: "new" }"#
+    assert manifest_dep_added("Package { deps: [$entries] }") == "Package { deps: [$entries$added] }"
+}
+
+test "manifest: the word deps elsewhere is not the field" {
+    let fields = r##"name: "deps: []", note: r#"deps: [ "#, grants: [Grant { deps: [] }], build: Build { deps: [Dep { name: "new" }] }"##
+    let manifest = "// deps: []\nPackage { $fields }"
+    let added = r#", deps: [Dep { name: "new" }]"#
+    assert manifest_dep_added(manifest) == "// deps: []\nPackage { $fields$added }"
+}
+
+test "manifest: official and other packages get exactly their form" {
+    let official = manifest_added("Package { deps: [] }", .Deps, "toml", true)
+    let other = manifest_added("Package { deps: [] }", .Deps, "toml", false)
+    assert official == r#"Package { deps: [Dep { name: "toml", source: .Blood }] }"#
+    assert other == r#"Package { deps: [Dep { name: "toml" }] }"#
+    for word in ["caps", "allow_ffi", "allow_callbacks", "ffi"] {
+        assert !official.contains(word) && !other.contains(word)
+    }
+}
+
+test "manifest: two additions one after the other" {
+    let first = manifest_added("Package {\n    name: \"a\"\n}\n", .TestDeps, "one", false)
+    assert manifest_added(first, .TestDeps, "two", true)
+        == "Package {\n    name: \"a\"\n    test_deps: [Dep { name: \"one\" }, Dep { name: \"two\", source: .Blood }]\n}\n"
+}
+
+test "manifest: refuses a package that is already listed" {
+    assert manifest_dep_added(r#"Package { deps: [Dep { name: "new" }] }"#)
+        == "<it already has an entry for new in deps>"
+    assert manifest_dep_added(r#"Package { test_deps: [Dep { name: "new" }] }"#)
+        == "<it already has an entry for new in test_deps>"
+}
+
+test "manifest: refuses lists it can't read for certain" {
+    assert manifest_dep_added("Package { deps: [], deps: [] }") == "<it has two deps fields>"
+    assert manifest_dep_added("Package { test_deps: [], test_deps: [] }") == "<it has two test_deps fields>"
+    assert manifest_dep_added("Package { deps: [Other { name: \"x\" }] }")
+        == "<an entry in deps is not a plain Dep { ... }>"
+    assert manifest_dep_added("Package { test_deps: [Dep { name: \"x\" } Dep { name: \"y\" }] }") == MANIFEST_UNREADABLE
+    assert manifest_dep_added("Package { deps: Dep { name: \"x\" } }") == "<deps is not a list>"
+    assert manifest_dep_added("Package { deps: [Dep { name: \"a\\n\" }] }")
+        == "<an entry in deps has no single plain name>"
+    assert manifest_dep_added("Package { deps: [Dep { name: \"a\", name: \"b\" }] }")
+        == "<an entry in deps has no single plain name>"
+}
+
+test "manifest: refuses a file it can't scan" {
+    let broken = [
+        "Package { deps: [",
+        "Package { deps: [Dep { name: \"x\" } }",
+        "Package { grants: [ (] ) }",
+        "Package { name: \"a\" } x",
+        "",
+        "Workspace { members: [] }",
+        "Package { deps: [,] }",
+        "Package { name: \"a\",, }",
+        "Package { name: \"a\" deps: [] }",
+        "Package { kind: a deps: [] }",
+    ]
+    for manifest in broken {
+        assert manifest_dep_added(manifest) == MANIFEST_UNREADABLE
+    }
+}
+
+test "manifest: refuses a package name that would not read back" {
+    for package in ["a\", caps: [.Fs], b: \"", "a\\b", "a\nb", "$$x"] {
+        assert manifest_added("Package { deps: [] }", .Deps, package, false)
+            == "<the edited file would not read back as expected>"
+    }
+}
+
+test "manifest: the name of a package" {
+    assert manifest_name_of("Package {\n    name: \"app\"\n}\n") == "[app]"
+    assert manifest_name_of("Package { name:\n    \"app\" }") == "[app]"
+    assert manifest_name_of("Package { version: \"1\" }") == "none"
+    assert manifest_name_of("Package { name: \"a\", name: \"b\" }") == "none"
+    assert manifest_name_of("Package { name: \"a\\tb\" }") == "none"
+    assert manifest_name_of("Package { name: \"$$a\" }") == "none"
+    assert manifest_name_of("Package { name: r\"a\" }") == "none"
+    assert manifest_name_of("Package { deps: [Dep { name: \"x\" }] // name: \"y\"\n }") == "none"
+    assert manifest_name_of("Workspace { name: \"a\" }") == "none"
+}
