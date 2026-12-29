@@ -15,6 +15,11 @@ struct Job {
 }
 
 priv fn read_job() -> Job needs { std.sys.Env } fails { UsageError } {
+    // The token belongs to that server, and everything here goes to github.com.
+    let server = std.sys.Env.var("GITHUB_SERVER_URL") ?? ""
+    if server != "" && server != "https://github.com" {
+        fail UsageError { message: "publish only works on github.com, not on $server" }
+    }
     let values: Vec<str> = []
     for name in ["GITHUB_REPOSITORY", "GH_TOKEN", "GITHUB_REF"] {
         let value = std.sys.Env.var(name) ?? ""
@@ -91,9 +96,11 @@ priv fn apply_checked(checkout: Checkout, env: Vec<str>, work: str, patch: str, 
     let text = std.text.join(names, "\0")
     write_file(list, text)?
     let _ = git(root, own, ["add", "--all", "--pathspec-from-file=$list", "--pathspec-file-nul"])?
-    // This is what gets committed, so it's what counts.
+    // This is what gets committed, so it's what counts. Git sorts both lists the same way.
+    let at: u64 = 0
     for name in check_changes(changed_files(root, own, "HEAD")?, checkout.prefix)? {
-        if !names.contains(name) {
+        while at < names.len() && names[at] != name { at += 1 }
+        if at == names.len() {
             fail EngineError { message: "the patch is refused: ${shorten(name, 300)} changed too when it was applied" }
         }
     }
@@ -115,8 +122,16 @@ priv fn push_bot_branch(checkout: Checkout, env: Vec<str>, job: Job, commit: str
     }
 }
 
-/// Publishes the results of a run as one pull request. Returns what it did, for people.
+/// Publishes the results of a run as one pull request. Returns what it did, for people. All it says
+/// goes to the log of a job that can write, so it's one line without commands for the runner.
 pub fn run_publish(options: PublishOptions) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UsageError, EngineError } {
+    try { one_line(publish_results(options)?) } catch {
+        UsageError { message } => fail UsageError { message: one_line(message) }
+        EngineError { message } => fail EngineError { message: one_line(message) }
+    }
+}
+
+priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UsageError, EngineError } {
     let results = read_results(absolute(options.results)?)?
     let report: view Report = results.report
     if report.status == .UpToDate { return "Already on Blood ${report.from}, so there is nothing to publish." }
@@ -124,6 +139,7 @@ pub fn run_publish(options: PublishOptions) -> str needs { Runner, std.sys.Fs, s
         return "The patch is empty, so there is no pull request to open. See report.json in the results of the engine's job."
     }
     let job = read_job()?
+    check_patch_size(results.patch)?
     let given = find_checkout(absolute(options.project)?)?
     let project = if given.prefix == "" { "." } else { given.prefix.clone() }
     if report.project != project {
@@ -151,37 +167,70 @@ pub fn run_publish(options: PublishOptions) -> str needs { Runner, std.sys.Fs, s
     if job.ref != "refs/heads/$base" {
         fail UsageError { message: "publish only works in a run on the default branch $base, not on ${job.ref}" }
     }
-    let text = PullText {
-        title: "Upgrade Blood from ${report.from} to ${report.to}",
-        body: pr_body(report),
-        draft: report.status != .Clean,
+    // Else a merged upgrade would be opened again, and an old run could undo a newer one.
+    if read_default_tip(github)? != head {
+        return "The branch $base has moved on since this run started, so its results are out of date and nothing is published. Start a new run, or wait for the next one."
     }
-    let plan = plan_pull(read_pulls(github, BOT_BRANCH)?, job.repo, text.title)
+    let upgrade = Upgrade { from: report.from.clone(), to: report.to.clone() }
+    let title = upgrade_title(upgrade)
+    let needs_work = report.status != .Clean
+    let pulls = read_pulls(github, BOT_BRANCH, base)?
+    let branch = read_bot_branch(github, BOT_BRANCH, head)?
+    let old = if branch is .Some(b) { b.sha.clone() } else { "" }
+    let plan = plan_pull(pulls, if old == "" { .None } else { .Some(old.clone()) }, upgrade)
     if plan is .Declined(number) {
-        return "Pull request #$number for this upgrade was closed, so it is not opened again. Reopen it to get updates."
+        return "Pull request #$number for this upgrade was closed, so it is not opened again. Reopen it, or delete the branch $BOT_BRANCH to get a new one."
     }
-    let old = ""
     let last: Option<BranchCommit> = .None
-    if read_bot_branch(github, BOT_BRANCH, head)? is .Some(branch) {
-        if changed_by_person(branch.commits, BOT_EMAIL) {
+    if branch is .Some(b) {
+        if !is_merged(pulls, b.sha) && changed_by_person(b.commits, BOT_EMAIL) {
             return "The branch $BOT_BRANCH has commits from someone else, so it is left alone. Merge its pull request, or delete the branch to get a new one."
         }
-        old = branch.sha.clone()
-        last = branch.commits.get_cloned(0)
+        last = b.commits.get_cloned(0)
     }
 
     let tree = apply_checked(checkout, env, work, patch, names)?
-    let same = if last is .Some(commit) { commit.tree == tree && commit.parents == [head.clone()] } else { false }
-    if !same {
-        let commit = git_word(root, own, ["commit-tree", "--no-gpg-sign", "-p", head.clone(), "-m", text.title.clone(), tree.clone()])?
-        push_bot_branch(checkout, env, job, commit, old)?
-    }
-    let state = if text.draft { "It needs work, so it is a draft." } else { "It is ready for review." }
+    let same = if last is .Some(c) { c.tree == tree && c.parents == [head.clone()] } else { false }
     if plan is .Update(pull) {
-        let note = update_pull(github, pull, text)?
-        if note != "" { return "Updated pull request #${pull.number}, but $note" }
-        return "Updated pull request #${pull.number}. $state"
+        if find_marker(pull.body) is .Some(marker) {
+            // The same change can be for another version, when the project has no pin.
+            if marker.from != upgrade.from || marker.to != upgrade.to { same = false }
+        }
     }
-    let number = create_pull(github, BOT_BRANCH, base, text)?
-    "Opened pull request #$number. $state"
+    let new = if same {
+        old.clone()
+    } else {
+        git_word(root, own, ["commit-tree", "--no-gpg-sign", "-p", head.clone(), "-m", title.clone(), tree.clone()])?
+    }
+    let body = pr_body(report)
+    let done = "$body\n\n${marker_line(Marker { from: upgrade.from.clone(), to: upgrade.to.clone(), commit: new.clone() })}"
+    if plan is .Update(pull) {
+        // Without news it stays as people left it. No marker means that someone rewrote the text.
+        if same && ((find_marker(pull.body) is .None) || pull.body.contains(" commit=$new -->")) {
+            return "Pull request #${pull.number} is up to date already."
+        }
+        let note = ""
+        if needs_work && !pull.draft {
+            // Before the push, so that nobody merges the new commit as a ready one.
+            note = try { set_draft(github, pull.number, true)?; "" } catch { EngineError { message } => message }
+        }
+        if !same { push_bot_branch(checkout, env, job, new, old)? }
+        if !needs_work && pull.draft {
+            // Until it's ready, the text names no commit, so the next run finishes what fails here.
+            let part = marker_line(Marker { from: upgrade.from.clone(), to: upgrade.to.clone(), commit: "unfinished" })
+            write_pull(github, pull.number, title, "$body\n\n$part")?
+            set_draft(github, pull.number, false)?
+        }
+        write_pull(github, pull.number, title, done)?
+        if note != "" { return "Updated pull request #${pull.number}. It needs work, but it is not a draft: $note" }
+        return "Updated pull request #${pull.number}. ${state_line(needs_work, needs_work)}"
+    }
+    if !same { push_bot_branch(checkout, env, job, new, old)? }
+    let made = create_pull(github, BOT_BRANCH, base, PullText { title, body: done, draft: needs_work })?
+    "Opened pull request #${made.number}. ${state_line(needs_work, made.draft)}"
+}
+
+priv fn state_line(needs_work: bool, draft: bool) -> str {
+    if !needs_work { return "It is ready for review." }
+    if draft { "It needs work, so it is a draft." } else { "It needs work. This repository has no drafts, so only its text says so." }
 }

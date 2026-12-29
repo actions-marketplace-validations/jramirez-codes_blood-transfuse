@@ -14,7 +14,7 @@ pub fn git_problem(ran: Ran) -> str {
     match ran.outcome {
         .Exited(code) => {
             let said = std.text.from_utf8_lossy(ran.stderr)
-            let line = shorten(said.trim(), 600)
+            let line = one_line(shorten(said.trim(), 600))
             if line == "" { "it exited with $code" } else { line }
         }
         .Signalled(number) => "it was stopped by signal $number",

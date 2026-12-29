@@ -1,0 +1,59 @@
+namespace transfuse
+
+priv fn size_error(patch: str) -> str {
+    try { check_patch_size(patch)?; "" } catch { EngineError { message } => message }
+}
+
+test "patch size: text files, with and without Git's header" {
+    let git = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+    assert measure_patch(git)? == PatchSize { files: 1, unpacked: 0 }
+    let both = "$git--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n"
+    assert measure_patch(both)?.files == 2
+    assert measure_patch("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b")? == PatchSize { files: 1, unpacked: 0 }
+    assert measure_patch("")? == PatchSize { files: 0, unpacked: 0 }
+}
+
+test "patch size: too many files" {
+    let many = std.text.repeat("diff --git a/x b/x\n", MAX_PATCH_FILES)
+    assert size_error(many) == ""
+    many.push("diff --git a/x b/x\n")
+    assert size_error(many) == "the patch is refused: it changes more than 10000 files"
+}
+
+test "patch size: literal parts count with what they unpack to" {
+    assert measure_patch("literal 12\nabc\n\nliteral 30\nabc\n")?.unpacked == 42
+    assert size_error("literal 268435456\n") == ""
+    for big in ["literal 268435457\n", "literal 200000000\n\nliteral 200000000\n", "literal 999999999999999\n"] {
+        assert size_error(big) == "the patch is refused: its binary files unpack to more than 268435456 bytes"
+    }
+    for bad in ["literal \n", "literal -1\n", "literal +5\n", "literal 5x\n", "literal 9999999999999999\n", "delta 5"] {
+        assert size_error(bad).contains("can't be read")
+    }
+}
+
+test "patch size: a delta counts with the file it makes" {
+    // Made by Git, from a file of 60000 bytes to one of the same size.
+    let real = "GIT binary patch\ndelta 18\nacmaEGh55l1<_%vMnJX%*Hh*W#d;tJl*$$I9C\n\ndelta 18\nacmaEGh55l1<_%vMnHSv2*!-O_^92B4VhQ&E\n"
+    assert measure_patch(real)?.unpacked == 2 * (18 + 60000)
+    for bad in ["delta 18\n!!\n", "delta 18\nacmaEGh55l1\n", "delta 18\nacmaEGh55l1<_%vMnJX%*Hh*W#d;tJl*$$I9 \n", "delta 18\n\n"] {
+        assert size_error(bad).contains("can't be read")
+    }
+}
+
+test "patch size: real binary changes by Git" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("size")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let path = std.path.join(b.repo, "b.bin")
+        let bytes: Vec<u8> = Vec.filled<u8>(3_000_000, 0)
+        std.sys.Fs.write(path, bytes)?
+        commit_all(b)
+        bytes[1000] = 1
+        std.sys.Fs.write(path, bytes)?
+        let patch = bench_git(b.repo, ["diff", "--binary"])
+        assert patch.contains("\ndelta ")
+        let size = measure_patch(patch)?
+        assert size.files == 1 && size.unpacked > 6_000_000 && size.unpacked < 6_100_000
+    }
+}

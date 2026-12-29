@@ -41,12 +41,24 @@ priv fn results_version(text: str, field: str) -> semver.Version fails { EngineE
     version
 }
 
-/// The steps of `upgrade_in`, all of which every upgrade reports.
+/// The steps of `upgrade_in`, all of which every upgrade reports. With `fetches`, it also fetched the
+/// packages for each compiler.
+priv fn results_steps(fetches: bool) -> Vec<(Phase, str)> {
+    let steps: Vec<(Phase, str)> = []
+    if fetches { steps.push((.Before, "pkg fetch")) }
+    steps.push((.Before, "check"))
+    steps.push((.Before, "test"))
+    steps.push((.Upgrade, "pkg update"))
+    if fetches { steps.push((.Upgrade, "pkg fetch")) }
+    steps.push((.Upgrade, "rewrite"))
+    steps.push((.Upgrade, "lint --fix"))
+    steps.push((.After, "check"))
+    steps.push((.After, "test"))
+    steps
+}
+
 priv fn results_check_commands(commands: Vec<CommandReport>) fails { EngineError } {
-    let steps: Vec<(Phase, str)> = [
-        (.Before, "check"), (.Before, "test"), (.Upgrade, "pkg update"), (.Upgrade, "rewrite"), (.Upgrade, "lint --fix"),
-        (.After, "check"), (.After, "test"),
-    ]
+    let steps = results_steps(commands.len() == results_steps(true).len())
     let wrong = "the commands are not the ones an upgrade runs"
     if commands.len() != steps.len() { fail results_unusable(wrong) }
     for i in 0..steps.len() {
@@ -70,11 +82,21 @@ pub fn parse_report(text: str) -> Report fails { EngineError } {
         std.json.Bad { .. } => fail results_unusable("it is not a report")
     }
     // Refuses unknown, missing, repeated and reordered fields at once
-    if report_json(report) != text {
+    let exact = report_json(report)
+    // Only `no_baseline` may be missing. A text in the report can't look like this line: its quotes
+    // would be escaped.
+    if exact != text && exact.replace("\n  \"no_baseline\": \"\",", "") != text {
         fail results_unusable("it is not exactly what this version of blood-transfuse writes")
     }
     if report.schema_version != 1 || report.tool != "blood-transfuse" {
         fail results_unusable("it has another schema version or tool")
+    }
+    let why = report.no_baseline
+    if why.len() > JUDGE_DETAIL_BYTES || why.contains("\n") || why.contains("\r") {
+        fail results_unusable("`no_baseline` is not one short line")
+    }
+    if why != "" && report.commands.len() != results_steps(true).len() {
+        fail results_unusable("it has a reason for no baseline, but did not fetch packages")
     }
     let from = results_version(report.from, "from")?
     let to = results_version(report.to, "to")?
@@ -100,13 +122,9 @@ priv fn results_refused(why: str) -> EngineError {
     EngineError { message: "the patch is refused: $why" }
 }
 
-/// Untrusted text for a message. Control characters could forge lines in a log.
+/// Untrusted text for a message.
 priv fn results_show(text: str, max: u64) -> str {
-    let bytes = std.bytes.of_str(text)
-    for i in 0..bytes.len() {
-        if bytes[i] < 32 || bytes[i] == 127 { bytes[i] = '?' }
-    }
-    shorten(std.text.from_utf8_lossy(bytes.view_of()), max)
+    one_line(shorten(text, max))
 }
 
 priv fn results_check_mode(mode: str, name: str) fails { EngineError } {
@@ -118,9 +136,14 @@ priv fn results_check_mode(mode: str, name: str) fails { EngineError } {
 }
 
 /// Whether Git or GitHub could read `part` as `.git` or `.github`. Windows drops trailing dots and
-/// spaces, and knows `.git` as `git~1`.
+/// spaces, and knows `.git` as `git~1`. macOS ignores some invisible characters.
 priv fn results_is_git_part(part: str) -> bool {
-    let bytes = std.bytes.of_str(part)
+    let seen = ""
+    for c in part.chars() {
+        if report_dropped(c) || (c >= 0x206A && c <= 0x206F) { continue }
+        std.text.push_char(mut seen, std.text.Char(c))
+    }
+    let bytes = std.bytes.of_str(seen)
     for i in 0..bytes.len() {
         bytes[i] = std.text.ascii_lower(bytes[i])
     }

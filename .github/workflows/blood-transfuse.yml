@@ -1,5 +1,6 @@
-# Upgrades this repository with the code in it. This is until the first release exists, after which the copy
-# in examples/ will do. The bot can't raise the Blood version in dev/Dockerfile
+# Upgrades this repository with the code in it. This is until the first release exists and this repository is
+# public, after which the copy in examples/ will do: the actions download the release without a login, and for a
+# private repository that gives a 404. The bot can't raise the Blood version in dev/Dockerfile
 name: Blood upgrade
 on:
   schedule:
@@ -13,7 +14,8 @@ concurrency:
 jobs:
   upgrade:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Up to 7 blood commands of 15 minutes each, the downloads and the build
+    timeout-minutes: 150
     permissions:
       contents: read
     steps:
@@ -35,7 +37,7 @@ jobs:
   publish:
     needs: upgrade
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: write
       pull-requests: write

@@ -13,7 +13,8 @@ concurrency:
 jobs:
   upgrade:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Up to 7 blood commands of 15 minutes each, and the downloads. Raise it with the action's `timeout`
+    timeout-minutes: 140
     permissions:
       contents: read
     steps:
@@ -32,7 +33,7 @@ jobs:
   publish:
     needs: upgrade
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: write
       pull-requests: write

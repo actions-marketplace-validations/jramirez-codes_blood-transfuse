@@ -165,6 +165,57 @@ test "results: the commands and their outcomes" {
     assert results_test_unusable(results_test_refused(silent))
 }
 
+/// A clean upgrade that also fetched the packages.
+priv fn results_test_fetched() -> Report {
+    let report = results_test_clean()
+    report.commands = [
+        results_test_command(.Before, "pkg fetch"), results_test_command(.Before, "check"),
+        results_test_command(.Before, "test"), results_test_command(.Upgrade, "pkg update"),
+        results_test_command(.Upgrade, "pkg fetch"), results_test_command(.Upgrade, "rewrite"),
+        results_test_command(.Upgrade, "lint --fix"), results_test_command(.After, "check"),
+        results_test_command(.After, "test"),
+    ]
+    report
+}
+
+test "results: an upgrade that fetches packages, in this order only" {
+    let wrong = "report.json is not usable: the commands are not the ones an upgrade runs"
+    assert results_test_refused(results_test_fetched()) == ""
+    for i in 0..9 {
+        let missing = results_test_fetched()
+        let _ = missing.commands.remove(i)?
+        assert results_test_refused(missing) == wrong
+    }
+    let twice = results_test_fetched()
+    twice.commands.push(results_test_command(.After, "test"))
+    assert results_test_refused(twice) == wrong
+    let early = results_test_fetched()
+    early.commands[3].command = "pkg fetch"
+    early.commands[4].command = "pkg update"
+    assert results_test_refused(early) == wrong
+}
+
+test "results: why there is no baseline" {
+    let line = "\n  \"no_baseline\": \"\","
+    for report in [results_test_clean(), results_test_fetched(), results_test_current()] {
+        let text = report_json(report)
+        assert text.contains(line)
+        assert results_test_why(text.replace(line, "")) == ""
+    }
+    let report = results_test_fetched()
+    report.no_baseline = std.text.repeat("x", 4000)
+    assert results_test_refused(report) == ""
+    for bad in [std.text.repeat("x", 4001), "a\nb", "a\rb"] {
+        report.no_baseline = bad.clone()
+        assert results_test_refused(report) == "report.json is not usable: `no_baseline` is not one short line"
+    }
+    let reports = [results_test_clean(), results_test_current()]
+    for report in mut reports {
+        report.no_baseline = "x"
+        assert results_test_refused(report).contains("did not fetch packages")
+    }
+}
+
 priv fn results_test_entry(old: str, new: str, name: str) -> str {
     ":$old $new aaaaaaa bbbbbbb M\0$name\0"
 }
@@ -222,7 +273,7 @@ test "results: names that are refused" {
         assert why.starts_with("the patch is refused: ")
         assert !why.contains("\n")
     }
-    for name in [".git/config", "sub/.git/config", ".GitHub/workflows/x.yml", ".github", ".git /x", ".github./x", "GIT~1/x", ".git. ./x"] {
+    for name in [".g\u{200C}it/config", ".git\u{206A}hub/x", ".git/config", "sub/.git/config", ".GitHub/workflows/x.yml", ".github", ".git /x", ".github./x", "GIT~1/x", ".git. ./x"] {
         assert results_test_changes(results_test_file(name), "").ends_with(" is in .git or .github")
     }
 }

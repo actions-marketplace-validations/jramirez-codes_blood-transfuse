@@ -13,7 +13,8 @@
 the official migrations, tests the project before and after, and shows which failures are new.
 
 > [!WARNING]
-> **Not ready to use yet.** There is no release yet, and the setup below only works once there is one.
+> **Not ready to use yet.** The setup below only works once there is a release and this repository is public: the actions
+> download the program without a login.
 
 ## How it works
 
@@ -42,7 +43,12 @@ An independent community project, not part of Blood. Written in Blood, much of i
 3. Start it once by hand under **Actions → Blood upgrade → Run workflow**, or wait for the daily run.
 
 When there is a newer Blood version, it pushes the branch `blood-transfuse/upgrade` and opens one pull request, or updates
-the open one. The pull request is a draft while something needs work. The full results are in the run's artifacts.
+the open one. The pull request is a draft while something needs work. The full results are in the run's artifacts. As long as
+neither the upgrade nor your default branch changes, it leaves the pull request as you left it.
+
+- **To refuse an upgrade**, close its pull request and keep the branch. The next Blood version gets a new pull request.
+- **To get a new pull request** for the same version, delete the branch `blood-transfuse/upgrade`. The next run starts over.
+  To go on with the closed one, reopen it.
 
 **Two jobs, two sets of permissions.** An upgrade runs your project's code and tests, and those can come from anywhere.
 
@@ -54,9 +60,10 @@ the open one. The pull request is a draft while something needs work. The full r
 `publish` gets only the patch and the report, and trusts neither. It refuses the whole patch if a file in it is outside the
 project, in `.git` or `.github`, a link or a submodule.
 
-**Your other workflows don't start by themselves.** GitHub doesn't start workflows for what the default token pushes or
-opens. Close and reopen the pull request to start them. To avoid that, pass `publish` the token of a GitHub App or a
-fine-grained personal access token with write access to contents and pull requests:
+**Your other workflows wait for you.** For a pull request made with the default token, GitHub creates the `pull_request` runs
+but holds them until someone with write access clicks **Approve workflows to run**. Workflows for pushes and other events
+don't start at all. To avoid both, pass `publish` the token of a GitHub App or a fine-grained personal access token with write
+access to contents and pull requests:
 
 ```yaml
       - uses: jramirez-codes/blood-transfuse/publish@v0.1.0
@@ -76,15 +83,23 @@ Raise it yourself after each upgrade. A pin in `package.blood` or `workspace.blo
 | `results` | publish | none, it is required |
 | `token` | publish | the workflow's own token |
 
+A run has up to 7 `blood` commands. With a higher `timeout`, also raise the `upgrade` job's `timeout-minutes`: a job that
+GitHub stops leaves no report.
+
 ### Limits
 
 - One project per repository, on github.com, and only from the default branch.
 - Linux runners on x86_64 or arm64 with Ubuntu 24.04 or newer.
 - If someone else adds commits to `blood-transfuse/upgrade`, it leaves the branch alone. Merge the pull request or delete the
   branch to get the next one.
-- If you close the pull request, that upgrade isn't opened again. The next Blood version gets a new one.
+- If your default branch changes during a run, that run publishes nothing. The next one does.
 - Private repositories on GitHub's free plan have no drafts. There the pull request only says that it needs work.
 - Without changes there is no pull request, even when something needs work: the run's results say what.
+- An open pull request stays as it is when the project is already up to date or the new patch is empty.
+- It refuses patches with a file name that isn't UTF-8 or has a backslash or a control character, with more than 10,000 files,
+  or with binary files that unpack to more than 256 MiB.
+- In public repositories, GitHub switches off scheduled workflows after 60 days without activity. You can turn them on again
+  under **Actions**.
 - It never merges, and never pushes to another branch.
 
 ## Run it
@@ -128,10 +143,11 @@ same user and could have changed it, so don't keep that folder between projects 
 You need Docker. `dev/blood test` runs the tests with the pinned compiler.
 
 This repository upgrades itself with [its own workflow](.github/workflows/blood-transfuse.yml), which builds the program from
-the checkout until there is a release. The bot can raise the pin in `package.blood`, but not the version and the two
+the checkout until there is a release and this repository is public. The bot can raise the pin in `package.blood`, but not the version and the two
 checksums in `dev/Dockerfile`: change those by hand in the same pull request, or CI still tests with the old compiler.
 
-A tag `v*` makes a release with binaries for both architectures. Raise the version in `package.blood` and `main.blood` first.
+A tag `v*` makes a release with binaries for both architectures. First raise the version in `package.blood`,
+`main.blood`, `examples/blood-transfuse.yml` and the setup above. The release stops when one of them doesn't match the tag.
 
 ## License
 

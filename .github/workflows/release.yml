@@ -32,6 +32,8 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/^ *version: "\([^"]*\)"$/\1/p' package.blood)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then echo "::error::tag $GITHUB_REF_NAME is not v$version of package.blood"; exit 1; fi
+          uses=$(grep -hoE 'jramirez-codes/blood-transfuse(/publish)?@[^ ]+' examples/blood-transfuse.yml README.md)
+          if awk -F@ -v tag="$GITHUB_REF_NAME" '$2 != tag { bad = 1 } END { exit !bad }' <<< "$uses"; then echo "::error::examples/blood-transfuse.yml or README.md names another version than $GITHUB_REF_NAME"; exit 1; fi
           said=$(./blood-transfuse --version)
           if [ "$said" != "blood-transfuse $version" ]; then echo "::error::the binary says $said, not version $version"; exit 1; fi
           mv blood-transfuse "blood-transfuse-$version-linux-$ARCH"

@@ -55,7 +55,17 @@ priv fn commit(author: str, committer: str) -> BranchCommit {
 }
 
 priv fn pull(number: u64, state: str, merged: bool, title: str, repo: str) -> Pull {
-    Pull { number, state: state.clone(), merged, draft: false, title: title.clone(), repo: .Some(repo.clone()) }
+    Pull {
+        number,
+        state: state.clone(),
+        merged,
+        draft: false,
+        title: title.clone(),
+        body: "",
+        head: SHA,
+        base: "main",
+        repo: .Some(repo.clone()),
+    }
 }
 
 priv fn default_branch_error(github: Github) -> str needs { Runner } {
@@ -79,11 +89,12 @@ priv fn create_error(github: Github, text: PullText) -> str needs { Runner, std.
     } catch { EngineError { message } => message }
 }
 
-priv fn update_error(github: Github, old: Pull, text: PullText) -> str needs { Runner, std.sys.Fs } {
-    try {
-        let _ = update_pull(github, old, text)?
-        ""
-    } catch { EngineError { message } => message }
+priv fn draft_error(github: Github, draft: bool) -> str needs { Runner } {
+    try { set_draft(github, 9, draft)?; "" } catch { EngineError { message } => message }
+}
+
+priv fn tip_error(github: Github) -> str needs { Runner } {
+    try { read_default_tip(github)? } catch { EngineError { message } => message }
 }
 
 test "github: gh gets only its own environment and the token is not in argv" {
@@ -172,17 +183,15 @@ test "github: only the bot's one commit is not a person's work" {
     assert changed_by_person([commit(BOT, BOT), commit(BOT, BOT)], BOT)
 }
 
-test "github: pull requests are listed with a deleted repository unknown" {
+test "github: pull requests of deleted repositories are left out" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("github")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
-        answer(dir, 0, "[{\"number\":7,\"state\":\"open\",\"merged\":false,\"draft\":false,\"title\":\"t\",\"repo\":\"Owner/name\"},{\"number\":3,\"state\":\"closed\",\"merged\":true,\"draft\":false,\"title\":\"t\",\"repo\":null}]\n")?
+        let rest = "\"draft\":false,\"title\":\"t\",\"body\":\"\",\"head\":\"$SHA\",\"base\":\"main\""
+        answer(dir, 0, "[{\"number\":3,\"state\":\"closed\",\"merged\":true,$rest,\"repo\":null},{\"number\":7,\"state\":\"open\",\"merged\":false,$rest,\"repo\":\"Owner/name\"}]\n")?
         provide { Runner.FakeGh(dir.clone()) } {
-            let pulls = read_pulls(github(dir), "bot")?
-            assert pulls.len() == 2
-            assert pulls[0] == pull(7, "open", false, "t", "Owner/name")
-            assert pulls[1].repo == .None
+            assert read_pulls(github(dir), "bot", "main")? == [pull(7, "open", false, "t", "Owner/name")]
         }
         assert seen(dir, "argv-0").contains("repos/Owner/name/pulls?head=Owner:bot&state=all&sort=created&direction=desc&per_page=100\n")
     }
@@ -190,18 +199,72 @@ test "github: pull requests are listed with a deleted repository unknown" {
 
 test "github: what to do about the pull request" {
     let repo = "Owner/name"
-    let open = pull(4, "open", false, "t", "owner/NAME")
-    let closed = pull(5, "closed", false, "t", repo)
-    assert plan_pull([], repo, "t") == .Create
-    assert plan_pull([open.clone()], repo, "t") == .Update(open.clone())
-    assert plan_pull([pull(1, "open", false, "t", "fork/name")], repo, "t") == .Create
-    let unknown = pull(2, "open", false, "t", repo)
+    let upgrade = Upgrade { from: "0.0.9", to: "0.0.10" }
+    let title = upgrade_title(upgrade)
+    let tip: Option<str> = .Some(SHA)
+    let open = pull(4, "open", false, title, repo)
+    let closed = pull(5, "closed", false, title, repo)
+    assert plan_pull([], tip, upgrade) == .Create
+    assert plan_pull([open.clone()], tip, upgrade) == .Update(open.clone())
+    assert plan_pull([closed.clone(), open.clone()], tip, upgrade) == .Update(open.clone())
+    assert plan_pull([closed.clone()], tip, upgrade) == .Declined(5)
+    // Its branch was deleted: that asks for a new one.
+    assert plan_pull([closed.clone()], .None, upgrade) == .Create
+    assert plan_pull([pull(5, "closed", false, "other", repo)], tip, upgrade) == .Create
+    assert plan_pull([pull(6, "closed", true, title, repo), closed.clone()], tip, upgrade) == .Create
+    // The marker counts more than a title that anyone can edit.
+    let renamed = pull(5, "closed", false, "other", repo)
+    renamed.body = marker_line(Marker { from: "0.0.9", to: "0.0.10", commit: SHA })
+    assert plan_pull([renamed.clone()], tip, upgrade) == .Declined(5)
+    renamed.title = title.clone()
+    renamed.body = marker_line(Marker { from: "0.0.8", to: "0.0.9", commit: SHA })
+    assert plan_pull([renamed.clone()], tip, upgrade) == .Create
+}
+
+test "github: only pull requests of this repository to the default branch are the bot's" {
+    let own = pull(4, "open", false, "t", "owner/NAME")
+    let other_base = pull(3, "open", false, "t", "Owner/name")
+    other_base.base = "release"
+    let unknown = pull(2, "open", false, "t", "")
     unknown.repo = .None
-    assert plan_pull([unknown.clone()], repo, "t") == .Create
-    assert plan_pull([closed.clone()], repo, "t") == .Declined(5)
-    assert plan_pull([closed.clone()], repo, "other") == .Create
-    assert plan_pull([pull(6, "closed", true, "t", repo)], repo, "t") == .Create
-    assert plan_pull([closed.clone(), open.clone()], repo, "t") == .Update(open.clone())
+    assert own_pulls([pull(5, "open", false, "t", "fork/name"), other_base.clone(), own.clone(), unknown.clone()], "Owner/name", "main") == [own.clone()]
+}
+
+test "github: a branch is merged when the last pull request took all of it" {
+    let merged = pull(5, "closed", true, "t", "Owner/name")
+    assert is_merged([merged.clone()], SHA)
+    assert !is_merged([merged.clone()], HEAD)
+    assert !is_merged([], SHA)
+    assert !is_merged([pull(5, "closed", false, "t", "Owner/name")], SHA)
+    assert !is_merged([pull(6, "closed", false, "t", "Owner/name"), merged.clone()], SHA)
+    assert !is_merged([merged.clone(), pull(4, "open", false, "t", "Owner/name")], SHA)
+}
+
+test "github: the marker in a pull request's text" {
+    let marker = Marker { from: "0.0.9", to: "0.0.10", commit: SHA }
+    let line = marker_line(marker)
+    assert find_marker("text\n\n$line") == .Some(marker.clone())
+    assert find_marker("text\r\n$line\r\nmore") == .Some(marker.clone())
+    // Text of the project comes first, so the last one is the bot's.
+    assert find_marker("<!-- blood-transfuse from=1 to=2 commit=3 -->\n$line") == .Some(marker.clone())
+    for bad in ["", "text", "<!-- blood-transfuse ", "<!-- blood-transfuse from=1 to=2 -->", "<!-- blood-transfuse to=1 from=2 commit=3 -->"] {
+        assert find_marker(bad) is .None
+    }
+}
+
+test "github: the tip of the default branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        answer(dir, 0, "$SHA\n")?
+        answer(dir, 1, "null\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            assert tip_error(github(dir)) == SHA
+            assert tip_error(github(dir)).contains("unreadable")
+        }
+        assert seen(dir, "argv-0") == "gh\napi\nrepos/Owner/name/commits/HEAD\n--jq\n.sha"
+    }
 }
 
 test "github: create sends the text unchanged, as a draft or ready" {
@@ -214,8 +277,8 @@ test "github: create sends the text unchanged, as a draft or ready" {
         let title = "a \"quoted\" `title`"
         let body = "line one\n```\n\"two\" \\ @x\n```\n"
         provide { Runner.FakeGh(dir.clone()) } {
-            assert create_pull(github(dir), "bot", "main", PullText { title: title.clone(), body: body.clone(), draft: true })? == 12
-            assert create_pull(github(dir), "bot", "main", PullText { title: title.clone(), body: body.clone(), draft: false })? == 13
+            assert create_pull(github(dir), "bot", "main", PullText { title: title.clone(), body: body.clone(), draft: true })?.number == 12
+            assert create_pull(github(dir), "bot", "main", PullText { title: title.clone(), body: body.clone(), draft: false })?.number == 13
         }
         assert seen(dir, "argv-0") == "gh\napi\n--method\nPOST\nrepos/Owner/name/pulls\n--input\n$dir/home/pull.json\n--jq\n.number"
         let sent = std.json.decode<GhNewPull>(seen(dir, "input-0"))?
@@ -233,13 +296,22 @@ test "github: a repository without drafts gets a ready pull request" {
         let t = std.r#test.TempDir.with_prefix("github")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
-        refuse(dir, 0, "gh: Validation Failed (HTTP 422)\nDraft pull requests are not supported in this repository.\n")?
+        // GitHub has two shapes for this. With `errors`, gh says nothing about drafts on stderr.
+        refuse(dir, 0, "gh: Validation Failed (HTTP 422)\n")?
+        answer(dir, 0, r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"Draft pull requests are not supported in this repository."}],"status":"422"}"#)?
         answer(dir, 1, "8\n")?
+        refuse(dir, 2, "gh: Draft pull requests are not supported in this repository. (HTTP 422)\n")?
+        answer(dir, 2, r#"{"message":"Draft pull requests are not supported in this repository.","status":"422"}"#)?
+        answer(dir, 3, "9\n")?
         provide { Runner.FakeGh(dir.clone()) } {
-            assert create_pull(github(dir), "bot", "main", PullText { title: "t", body: "b", draft: true })? == 8
+            for number in [8u64, 9] {
+                let made = create_pull(github(dir), "bot", "main", PullText { title: "t", body: "b", draft: true })?
+                assert made.number == number && !made.draft
+            }
         }
-        assert std.json.decode<GhNewPull>(seen(dir, "input-0"))?.draft
-        assert !(std.json.decode<GhNewPull>(seen(dir, "input-1"))?.draft)
+        for (name, draft) in [("input-0", true), ("input-1", false), ("input-2", true), ("input-3", false)] {
+            assert std.json.decode<GhNewPull>(seen(dir, name))?.draft == draft
+        }
     }
 }
 
@@ -249,16 +321,18 @@ test "github: another failure to create is not retried, and a bad number is refu
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
         refuse(dir, 0, "gh: Validation Failed (HTTP 422)\n")?
+        answer(dir, 0, r#"{"message":"Validation Failed","errors":["plain",{"field":"base","code":"invalid"},{"message":"No commits\n::error::x $TOKEN"}]}"#.replace("$$TOKEN", TOKEN))?
         answer(dir, 1, "+5\n")?
         provide { Runner.FakeGh(dir.clone()) } {
-            assert create_error(github(dir), PullText { title: "t", body: "b", draft: true }).contains("HTTP 422")
+            assert create_error(github(dir), PullText { title: "t", body: "b", draft: true })
+                == "could not open a pull request from bot: gh: Validation Failed (HTTP 422): plain; base invalid; No commits ::error::x ***"
             assert seen(dir, "argv-1") == ""
             assert create_error(github(dir), PullText { title: "t", body: "b", draft: true }).contains("unreadable")
         }
     }
 }
 
-test "github: update leaves the draft state alone when it is right" {
+test "github: a new title and text arrive unchanged" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("github")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -266,8 +340,7 @@ test "github: update leaves the draft state alone when it is right" {
         let title = "a \"quoted\" `title`"
         let body = "one\ntwo `three`"
         provide { Runner.FakeGh(dir.clone()) } {
-            let old = pull(9, "open", false, "old", "Owner/name")
-            assert update_pull(github(dir), old, PullText { title: title.clone(), body: body.clone(), draft: false })? == ""
+            write_pull(github(dir), 9, title, body)?
         }
         assert seen(dir, "argv-0") == "gh\napi\n--method\nPATCH\nrepos/Owner/name/pulls/9\n--input\n$dir/home/pull.json"
         let sent = std.json.decode<GhPullText>(seen(dir, "input-0"))?
@@ -277,36 +350,20 @@ test "github: update leaves the draft state alone when it is right" {
     }
 }
 
-test "github: update changes to ready and to draft" {
+test "github: ready and draft, and both failing" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("github")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
-        provide { Runner.FakeGh(dir.clone()) } {
-            let old = pull(9, "open", false, "t", "Owner/name")
-            old.draft = true
-            assert update_pull(github(dir), old, PullText { title: "t", body: "b", draft: false })? == ""
-            old.draft = false
-            assert update_pull(github(dir), old, PullText { title: "t", body: "b", draft: true })? == ""
-        }
-        assert seen(dir, "argv-1") == "gh\npr\nready\n9\n--repo\nOwner/name"
-        assert seen(dir, "argv-3") == "gh\npr\nready\n9\n--repo\nOwner/name\n--undo"
-    }
-}
-
-test "github: failing to become ready is an error, failing to become a draft is a note" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("github")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let dir = t.path().clone()
-        refuse(dir, 1, "no\n")?
+        refuse(dir, 2, "no\n")?
         refuse(dir, 3, "no\n")?
         provide { Runner.FakeGh(dir.clone()) } {
-            let old = pull(9, "open", false, "t", "Owner/name")
-            old.draft = true
-            assert update_error(github(dir), old, PullText { title: "t", body: "b", draft: false }) == "could not mark pull request #9 ready for review: no"
-            old.draft = false
-            assert update_pull(github(dir), old, PullText { title: "t", body: "b", draft: true })? == "could not turn pull request #9 into a draft: no"
+            assert draft_error(github(dir), false) == ""
+            assert draft_error(github(dir), true) == ""
+            assert draft_error(github(dir), false) == "could not mark pull request #9 ready for review: no"
+            assert draft_error(github(dir), true) == "could not turn pull request #9 into a draft: no"
         }
+        assert seen(dir, "argv-0") == "gh\npr\nready\n9\n--repo\nOwner/name"
+        assert seen(dir, "argv-1") == "gh\npr\nready\n9\n--repo\nOwner/name\n--undo"
     }
 }

@@ -1,0 +1,142 @@
+namespace transfuse
+
+const MAX_PATCH_FILES: u64 = 10_000
+const MAX_UNPACKED: u64 = 268_435_456
+const BASE85: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+
+/// What Git would have to handle for a patch, before it does.
+@derive(Copy, Eq, Show)
+pub struct PatchSize {
+    pub files: u64
+    /// Bytes that the binary parts say they unpack to.
+    pub unpacked: u64
+}
+
+/// Refuses a patch that is small as a file but not for Git, which unpacks binary parts in memory.
+pub fn check_patch_size(patch: [u8]) fails { EngineError } {
+    let size = measure_patch(patch)?
+    if size.files > MAX_PATCH_FILES { fail results_refused("it changes more than $MAX_PATCH_FILES files") }
+    if size.unpacked > MAX_UNPACKED { fail results_refused("its binary files unpack to more than $MAX_UNPACKED bytes") }
+}
+
+/// Counts what `patch` declares. Text that only looks like a header counts too: that's the safe side.
+pub fn measure_patch(patch: [u8]) -> PatchSize fails { EngineError } {
+    let size = PatchSize { files: 0, unpacked: 0 }
+    let old_name = false
+    let headed = false
+    let at: u64 = 0
+    while at < patch.len {
+        let end = line_end(patch, at)
+        let line = patch[at..end]
+        at = end + 1
+        if has_start(line, "diff --git ") {
+            size.files += 1
+            headed = true
+        } else if old_name && has_start(line, "+++ ") {
+            // Git takes files without its own header line too.
+            if !headed { size.files += 1 }
+            headed = false
+        }
+        old_name = has_start(line, "--- ")
+        if has_start(line, "literal ") {
+            size.unpacked = add_size(size.unpacked, declared_size(line["literal ".len()..])?)
+        } else if has_start(line, "delta ") {
+            size.unpacked = add_size(size.unpacked, declared_size(line["delta ".len()..])?)
+            size.unpacked = add_size(size.unpacked, delta_result(patch, at)?)
+        }
+    }
+    size
+}
+
+priv fn line_end(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len && bytes[i] != '\n' { i += 1 }
+    i
+}
+
+priv fn has_start(line: [u8], start: str) -> bool {
+    if line.len < start.len() { return false }
+    for i in 0..start.len() {
+        if line[i] != start.byte(i) { return false }
+    }
+    true
+}
+
+/// Never overflows: past the limit the exact number doesn't matter.
+priv fn add_size(a: u64, b: u64) -> u64 {
+    if b > MAX_UNPACKED || a > MAX_UNPACKED { MAX_UNPACKED + 1 } else { a + b }
+}
+
+priv fn broken_binary() -> EngineError {
+    results_refused("it has a binary part that can't be read")
+}
+
+priv fn declared_size(digits: [u8]) -> u64 fails { EngineError } {
+    if digits.len == 0 || digits.len > 15 { fail broken_binary() }
+    let n: u64 = 0
+    for i in 0..digits.len {
+        if !std.text.is_ascii_digit(digits[i]) { fail broken_binary() }
+        n = n * 10 + (digits[i] - '0').to_u64()
+    }
+    n
+}
+
+/// The size of the file that the delta with its data at `from` makes. A few bytes can make a big one.
+priv fn delta_result(patch: [u8], from: u64) -> u64 fails { EngineError } {
+    let packed: Vec<u8> = []
+    let at = from
+    // More than any header of compressed data needs.
+    for _ in 0..12 {
+        let end = line_end(patch, at)
+        if end == at || at >= patch.len { break }
+        unpack_base85(patch[at..end], mut packed)?
+        at = end + 1
+    }
+    let head: Vec<u8> = []
+    try {
+        let _ = std.compress.deflate.inflate_zlib_prefix_into(packed, std.compress.deflate.Options { max_out: 20 }, mut head)?
+    } catch {
+        _ => fail broken_binary()
+    }
+    // Two numbers in groups of 7 bits, the lowest first: the old size and the new one.
+    let i: u64 = 0
+    while i < head.len() && head[i] >= 128 { i += 1 }
+    i += 1
+    let size: u64 = 0
+    let scale: u64 = 1
+    while i < head.len() && scale < 1_000_000_000_000 {
+        size += (head[i] & 127).to_u64() * scale
+        if head[i] < 128 { return size }
+        scale = scale * 128
+        i += 1
+    }
+    fail broken_binary()
+}
+
+/// Reads one line of Git's binary data: a letter for the length, then 5 characters for each 4 bytes.
+priv fn unpack_base85(line: [u8], mut out: Vec<u8>) fails { EngineError } {
+    let c = line[0]
+    let len: u64 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 1 } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 27 } else { 0 }
+    if len == 0 || line.len != 1 + (len + 3) / 4 * 5 { fail broken_binary() }
+    for group in 0..(len + 3) / 4 {
+        let value: u64 = 0
+        for i in 0..5 {
+            let digit = base85_digit(line[1 + group * 5 + i])
+            if digit == 85 { fail broken_binary() }
+            value = value * 85 + digit
+        }
+        if value > 4_294_967_295 { fail broken_binary() }
+        for i in 0..std.num.min(4, len - group * 4) {
+            let divisor: u64 = if i == 0 { 16_777_216 } else if i == 1 { 65_536 } else if i == 2 { 256 } else { 1 }
+            out.push((value / divisor % 256).to_u8())
+        }
+    }
+}
+
+/// 85 for a character that isn't one.
+priv fn base85_digit(c: u8) -> u64 {
+    for i in 0..BASE85.len() {
+        if BASE85.byte(i) == c { return i }
+    }
+    85
+}

@@ -125,6 +125,9 @@ pub struct Report {
     pub pin_held: bool = false
     pub commands: Vec<CommandReport> = []
     pub comparisons: Vec<ComparisonReport> = []
+    /// Why the old compiler never got to look at the code, or "". Then no later failure is judged.
+    /// Quotes the compiler: untrusted.
+    pub no_baseline: str = ""
     pub failures: Failures = Failures {}
     pub manual_work: Vec<ManualWork> = []
     /// Automatic fixes that `blood lint --fix` knows about but did not apply. Not a failure.
