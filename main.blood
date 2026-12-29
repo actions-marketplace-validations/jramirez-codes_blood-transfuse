@@ -1,7 +1,7 @@
 namespace transfuse
 
 pub fn version_line() -> str {
-    "blood-transfuse 0.2.0\n"
+    "blood-transfuse 0.3.0\n"
 }
 
 priv fn status_line(status: Status, out: str) -> str {
@@ -51,5 +51,5 @@ pub fn main() -> u8 {
 }
 
 test "names itself" {
-    assert version_line() == "blood-transfuse 0.2.0\n"
+    assert version_line() == "blood-transfuse 0.3.0\n"
 }
