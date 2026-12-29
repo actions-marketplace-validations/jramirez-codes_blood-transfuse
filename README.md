@@ -93,11 +93,16 @@ An upgrade runs up to 9 `blood` commands, each with this limit. With a higher `t
 - Linux runners on x86_64 or arm64 with Ubuntu 24.04 or newer.
 - If someone else adds commits to `blood-transfuse/upgrade`, it leaves the branch alone. Merge the pull request or delete the
   branch to get the next one.
-- If your default branch changes during a run, that run publishes nothing. The next one does. Old results also publish
-  nothing once there is a pull request for a newer Blood version.
+- If your default branch changes during a run, that run publishes nothing. The next one does.
+- It doesn't go back to an older Blood version than its last pull request was for. To do that on purpose, delete the branch
+  `blood-transfuse/upgrade` first.
 - Private repositories on GitHub's free plan have no drafts. There the pull request only says that it needs work.
+- When GitHub refuses to turn a pull request into a draft for another reason, the text says that it needs work, and each run
+  tries again. When GitHub gives no answer, nothing is pushed.
 - Without changes there is no pull request, even when something needs work: the run's results say what.
 - An open pull request stays as it is when the project is already up to date or the new patch is empty.
+- `publish` only accepts a patch in the form that the engine writes, with one entry for each file and without copies or
+  renames. A moved file is one deleted and one new file.
 - It refuses patches with a file name that isn't UTF-8 or has a backslash or a control character, with more than 10,000 files,
   or with binary changes that unpack to more than 256 MiB, where the old and the new version of a file both count.
 - In public repositories, GitHub switches off scheduled workflows after 60 days without activity. You can turn them on again

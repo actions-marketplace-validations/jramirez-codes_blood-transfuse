@@ -247,21 +247,29 @@ test "github: a branch is merged when the last pull request took all of it" {
 
 test "github: a pull request for a newer version than the results" {
     let repo = "Owner/name"
+    let tip: Option<str> = .Some(SHA)
     let newer = pull(5, "closed", false, "Upgrade Blood from 0.0.9 to 0.0.11", repo)
     let older = pull(4, "closed", false, "Upgrade Blood from 0.0.8 to 0.0.9", repo)
-    assert newer_pull([newer.clone(), older.clone()], "0.0.10") == .Some(5)
-    assert newer_pull([newer.clone()], "0.0.11") == .None
+    assert newer_pull([newer.clone(), older.clone()], tip, "0.0.10") == .Some(5)
+    assert newer_pull([newer.clone()], tip, "0.0.11") == .None
+    // Without its branch, or with another commit there, a closed or merged one is over.
+    for merged in [false, true] {
+        newer.merged = merged
+        assert newer_pull([newer.clone()], tip, "0.0.10") == .Some(5)
+        assert newer_pull([newer.clone()], .None, "0.0.10") == .None
+        assert newer_pull([newer.clone()], .Some(HEAD), "0.0.10") == .None
+    }
     // Only the last one counts, and an open one.
-    assert newer_pull([older.clone(), newer.clone()], "0.0.10") == .None
+    assert newer_pull([older.clone(), newer.clone()], tip, "0.0.10") == .None
     newer.state = "open"
-    assert newer_pull([older.clone(), newer.clone()], "0.0.10") == .Some(5)
+    assert newer_pull([older.clone(), newer.clone()], tip, "0.0.10") == .Some(5)
     // The marker counts more than the title, and other words say nothing.
     newer.body = marker_line(Marker { from: "0.0.9", to: "0.0.10", status: "clean", commit: SHA })
-    assert newer_pull([newer.clone()], "0.0.10") == .None
+    assert newer_pull([newer.clone()], tip, "0.0.10") == .None
     for title in ["", "Upgrade Blood from 0.0.9 to me", "Upgrade Rust from 0.0.9 to 0.0.11"] {
-        assert newer_pull([pull(5, "open", false, title, repo)], "0.0.10") == .None
+        assert newer_pull([pull(5, "open", false, title, repo)], tip, "0.0.10") == .None
     }
-    assert newer_pull([], "0.0.10") == .None
+    assert newer_pull([], tip, "0.0.10") == .None
 }
 
 test "github: the marker in a pull request's text" {
@@ -380,17 +388,21 @@ test "github: ready and draft, and both failing" {
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
         refuse(dir, 2, "no\n")?
-        refuse(dir, 3, "GraphQL: Draft pull requests are not supported in this repository. (convertPullRequestToDraft)\n")?
-        refuse(dir, 4, "GraphQL: Something else (convertPullRequestToDraft)\n")?
-        refuse(dir, 5, "GraphQL: API rate limit exceeded\n")?
-        refuse(dir, 6, "HTTP 500: draft (https://api.github.com/graphql)\n")?
+        refuse(dir, 3, "API call failed: GraphQL: Draft pull requests are not supported in this repository. (convertPullRequestToDraft)\n")?
+        refuse(dir, 4, "API call failed: GraphQL: Resource not accessible by integration (convertPullRequestToDraft)\n")?
+        let passing = [
+            "API call failed: GraphQL: API rate limit exceeded", "API call failed: GraphQL: Something went wrong while executing your query.",
+            "API call failed: HTTP 502: Bad gateway (https://api.github.com/graphql)", "GraphQL: Could not resolve to a PullRequest (repository.pullRequest)",
+            "GraphQL: Draft pull requests are not supported in this repository.",
+        ]
+        for i in 0..passing.len { refuse(dir, 5 + i, "${passing[i]}\n")? }
         provide { Runner.FakeGh(dir.clone()) } {
             assert ready_error(github(dir)) == ""
             assert make_draft(github(dir), 9)? == .Done
             assert ready_error(github(dir)) == "could not mark pull request #9 ready for review: no"
             assert make_draft(github(dir), 9)? == .Unsupported
             assert make_draft(github(dir), 9)? is .Refused(_)
-            for why in ["GraphQL: API rate limit exceeded", "HTTP 500: draft (https://api.github.com/graphql)"] {
+            for why in passing {
                 assert drafted(github(dir)) == "could not turn pull request #9 into a draft: $why"
             }
         }

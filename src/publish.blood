@@ -178,11 +178,12 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
     if read_default_tip(github)? != head {
         return "The branch $base has moved on since this run started, so its results are out of date and nothing is published. Start a new run, or wait for the next one."
     }
-    if newer_pull(pulls, upgrade.to) is .Some(number) {
-        return "Pull request #$number is for a newer version than Blood ${upgrade.to}, so these results are out of date and nothing is published. Start a new run, or wait for the next one."
-    }
     let old = if branch is .Some(b) { b.sha.clone() } else { "" }
-    let plan = plan_pull(pulls, if old == "" { .None } else { .Some(old.clone()) }, upgrade)
+    let tip: Option<str> = if old == "" { .None } else { .Some(old.clone()) }
+    if newer_pull(pulls, tip, upgrade.to) is .Some(number) {
+        return "Pull request #$number is for a newer version than Blood ${upgrade.to}, so nothing is published. To go to ${upgrade.to} anyway, delete the branch $BOT_BRANCH and start a new run."
+    }
+    let plan = plan_pull(pulls, tip, upgrade)
     if plan is .Declined(number) {
         return "Pull request #$number for this upgrade was closed, so it is not opened again. Reopen it, or delete the branch $BOT_BRANCH to get a new one."
     }
@@ -218,18 +219,17 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
         let stale = if known is .Some(marker) { marker.commit != new || marker.status != status } else { false }
         let news = !same || stale
         if !news { return "Pull request #${pull.number} is up to date already." }
+        let to_draft = needs_work && !pull.draft
+        // An old marker could fit the next result again, and none counts as no news.
+        if to_draft || (!same && known.is_none()) { write_pull(github, pull.number, title, unfinished)? }
         // Before the push, so that nobody merges the new commit as a ready one.
-        let drafted: Drafted = if needs_work && !pull.draft { make_draft(github, pull.number)? } else { .Done }
-        if !same {
-            if known.is_none() { write_pull(github, pull.number, title, unfinished)? }
-            push_bot_branch(checkout, env, job, new, old)?
-        }
+        let drafted: Drafted = if to_draft { make_draft(github, pull.number)? } else { .Done }
+        if !same { push_bot_branch(checkout, env, job, new, old)? }
         if !needs_work && pull.draft {
             write_pull(github, pull.number, title, unfinished)?
             mark_ready(github, pull.number)?
         }
         if drafted is .Refused(why) {
-            write_pull(github, pull.number, title, unfinished)?
             return "Updated pull request #${pull.number}. It needs work, but it is not a draft, and the next run tries that again: $why"
         }
         write_pull(github, pull.number, title, done)?

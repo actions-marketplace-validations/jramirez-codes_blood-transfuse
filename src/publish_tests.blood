@@ -64,10 +64,12 @@ priv fn play_gh(dir: str, request: Request) -> Ran needs { Runner, std.sys.Fs } 
     save_pulls(dir, pulls)
     if words.starts_with("gh pr ready 7 ") && pulls.len() > 0 {
         if words.ends_with(" --undo") && (std.sys.Fs.exists("$dir/no_drafts") ?? false) {
-            // Not known from GitHub: the words are those for a new pull request.
-            return gh_says("GraphQL: Draft pull requests are not supported in this repository. (convertPullRequestToDraft)", "")
+            // The start is gh's. GitHub's own words are those for a new pull request.
+            return gh_says("API call failed: GraphQL: Draft pull requests are not supported in this repository. (convertPullRequestToDraft)", "")
         }
         pulls[0].draft = words.ends_with(" --undo")
+        let after = std.sys.Fs.read_text("$dir/fail_after_draft") ?? ""
+        if after != "" { std.sys.write_text("$dir/fail", after) ?? () }
         save_pulls(dir, pulls)
         return played("")
     }
@@ -306,7 +308,7 @@ test "publish: another result for the same commit is news" {
         let first = bot_commit(b)
         let _ = writes(b)
         for (script, said, wrote) in [
-            ("exit 1", "It needs work, so it is a draft.", "draft text"), ("exit 0", "It is ready for review.", "text ready text"),
+            ("exit 1", "It needs work, so it is a draft.", "text draft text"), ("exit 0", "It is ready for review.", "text ready text"),
         ] {
             on(b, "0.0.10", "check", script)?
             upgraded(b)?
@@ -351,9 +353,12 @@ test "publish: results that are older than the newest pull request" {
         let _ = writes(b)
         for state in ["open", "closed"] {
             change_newest(b, Pull { state: state.clone(), ..newest(b)? })
-            assert publish(b)?.starts_with("Pull request #7 is for a newer version than Blood 0.0.10, so these results are out of date")
+            assert publish(b)?.starts_with("Pull request #7 is for a newer version than Blood 0.0.10, so nothing is published.")
             assert writes(b) == "" && bot_commit(b) == before
         }
+        // The way out that it names.
+        let _ = github_git(b, ["branch", "-D", BOT_BRANCH])
+        assert publish(b)? == OPENED
     }
 }
 
@@ -395,7 +400,7 @@ test "publish: a draft before the push, ready only after it" {
         upgraded(b)?
         let _ = writes(b)
         assert publish(b)? == "Updated pull request #7. It needs work, so it is a draft."
-        assert writes(b) == "draft push text"
+        assert writes(b) == "text draft push text"
         let pull = newest(b)?
         assert pull.draft && pull.body.contains("needs work before merging") && !pull.body.contains("@someone")
 
@@ -439,6 +444,31 @@ test "publish: the next run finishes an update that failed half-way" {
     }
 }
 
+test "publish: no draft stays stuck when an update failed and the result went back" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        upgraded(b)?
+        assert publish(b)? == OPENED
+        // The same commit whose text fails after the draft, and another one that can't be pushed.
+        for (lint, name, part) in [("exit 0", "fail_after_draft", "--method PATCH"), ("echo x > more", "fail", " push ")] {
+            on(b, "0.0.10", "check", "exit 1")?
+            on(b, "0.0.10", "lint", lint)?
+            upgraded(b)?
+            std.sys.write_text("${b.dir}/$name", part)?
+            assert publish(b)?.starts_with("engine: could not ")
+            assert newest(b)?.draft
+            for file in ["fail", "fail_after_draft"] { std.sys.Fs.remove("${b.dir}/$file") ?? () }
+            on(b, "0.0.10", "check", "exit 0")?
+            on(b, "0.0.10", "lint", "exit 0")?
+            upgraded(b)?
+            assert publish(b)? == "Updated pull request #7. It is ready for review."
+            assert !newest(b)?.draft
+        }
+    }
+}
+
 test "publish: a repository without drafts" {
     provide { PublishTest } {
         let t = std.r#test.TempDir.with_prefix("publish")?
@@ -453,7 +483,7 @@ test "publish: a repository without drafts" {
         upgraded(b)?
         let _ = writes(b)
         assert publish(b)? == "Updated pull request #7. It needs work. This repository has no drafts, so only its text says so."
-        assert writes(b) == "draft push text"
+        assert writes(b) == "text draft push text"
         assert publish(b)? == "Pull request #7 is up to date already."
     }
 }
@@ -473,10 +503,10 @@ test "publish: when a pull request can't become a draft" {
         std.sys.write_text("${b.dir}/fail", "pr ready")?
         // No answer: nothing is pushed.
         assert publish(b)? == "engine: could not turn pull request #7 into a draft: HTTP 500: told to fail"
-        assert writes(b) == "draft" && bot_commit(b) == first
+        assert writes(b) == "text draft" && bot_commit(b) == first
         // An answer that may mean that there are no drafts: it goes on, and tries again each time.
-        std.sys.write_text("${b.dir}/fail_says", "GraphQL: Not this time (convertPullRequestToDraft)")?
-        for wrote in ["draft push text", "draft text"] {
+        std.sys.write_text("${b.dir}/fail_says", "API call failed: GraphQL: Not this time (convertPullRequestToDraft)")?
+        for wrote in ["text draft push", "text draft"] {
             assert publish(b)?.starts_with("Updated pull request #7. It needs work, but it is not a draft, and the next run tries that again: ")
             assert writes(b) == wrote && !newest(b)?.draft
         }
@@ -640,15 +670,17 @@ test "publish: refuses hostile patches before it calls GitHub" {
             assert said.starts_with("engine: ") && said.contains(why)
         }
         std.sys.write_text("${b.options.out}/changes.patch", "not a patch\n")?
-        assert publish_from(b, "app")?.starts_with("engine: git apply failed")
-        std.sys.write_text("${b.options.out}/changes.patch", "${good}GIT binary patch\nliteral 999999999\n")?
+        assert publish_from(b, "app")? == "engine: the patch is refused: line 1 is not in the form that the engine writes"
+        std.sys.write_text("${b.options.out}/changes.patch", "${good}diff --git a/app/x b/app/x\nnew file mode 100644\nGIT binary patch\nliteral 999999999\nabc\n\nliteral 0\nHcmV?d00001\n\n")?
         assert publish_from(b, "app")?.contains("unpack to more than")
         // Each of these would make Git hold the whole file once more.
         let copy = "diff --git a/app/app.blood b/app/c\nsimilarity index 100%\ncopy from app/app.blood\ncopy to app/c\n"
         let mode = "diff --git a/app/app.blood b/app/app.blood\nold mode 100644\nnew mode 100755\n"
         let quoted = "diff --git \"a/app/\\141pp.blood\" \"b/app/\\141pp.blood\"\nold mode 100755\nnew mode 100644\n"
         for (more, why) in [
-            (copy.clone(), "copies or renames a file"), (copy.replace("copy", "rename"), "copies or renames a file"),
+            (copy.clone(), "is not in the form"), (copy.replace("copy", "rename"), "is not in the form"),
+            ("diff --git a/app/app.blood b/app/c\n--- a/app/app.blood\n+++ b/app/c\n@@ -1 +1 @@\n-namespace app\n+x\n", "is not in the form"),
+            ("diff --git a/app/app.blood b/app/c\nold mode 100644\nnew mode 100755\n", "is not in the form"),
             ("$mode$mode", "app/app.blood is in it more than once"), ("$mode$quoted", "app/app.blood is in it more than once"),
         ] {
             std.sys.write_text("${b.options.out}/changes.patch", "$good$more")?
@@ -659,6 +691,37 @@ test "publish: refuses hostile patches before it calls GitHub" {
         std.sys.write_text("${b.options.out}/changes.patch", good)?
         assert publish_from(b, "app")? == OPENED
         assert github_git(b, ["diff", "--name-only", "main", BOT_BRANCH]) == "app/package.blood\n"
+    }
+}
+
+test "publish: every kind of change that the engine writes" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let zeros: Vec<u8> = Vec.filled<u8>(60_000, 0)
+        for name in ["big.bin", "gone.bin"] { std.sys.Fs.write("${b.repo}/$name", zeros)? }
+        std.sys.Fs.write("${b.repo}/small.bin", [0u8, 1, 2])?
+        for name in ["emptied", "mode.sh", "a b", "q\"ż"] { put("${b.repo}/$name", "one\n", 420)? }
+        put("${b.repo}/headers", "-- a/x\n-- /dev/null\ndiff --git a/q b/q\nkeep\nno line end", 420)?
+        commit_all(b)
+        on(b, "0.0.10", "lint", r#"echo two > app.blood
+printf '\001' | dd of=big.bin bs=1 seek=1000 conv=notrunc 2>/dev/null
+printf '\003\000\004' > small.bin
+: > fresh; : > emptied; rm gone.bin; chmod 755 mode.sh
+echo two >> 'a b'; echo two >> 'q"ż'
+printf '++ b/x\nGIT binary patch\n@@ -1 +1 @@\nkeep\nstill no line end' > headers"#)?
+        upgraded(b)?
+        let patch = result(b, "changes.patch")?
+        for part in [
+            "\ndelta ", "\nliteral ", "\nnew file mode 100644\nindex ", "\ndeleted file mode ", "\nold mode 100644\nnew mode 100755\n",
+            "\n--- a/a b\t\n", "\n--- \"a/q\\\"", "\n--- a/x\n", "\n+++ b/x\n", "\n+GIT binary patch\n", "\n\\ No newline",
+        ] { assert patch.contains(part) }
+        assert measure_patch(patch)?.files == 11
+        assert publish(b)? == OPENED
+        assert github_git(b, ["diff", "--name-only", "-z", "main", BOT_BRANCH]).split("\0").len() == 12
+        assert github_git(b, ["show", "$BOT_BRANCH:headers"]) == "++ b/x\nGIT binary patch\n@@ -1 +1 @@\nkeep\nstill no line end"
+        assert github_git(b, ["ls-tree", BOT_BRANCH, "mode.sh"]).starts_with("100755 ")
     }
 }
 

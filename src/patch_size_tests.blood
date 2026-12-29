@@ -4,39 +4,115 @@ priv fn size_error(patch: str) -> str {
     try { check_patch_size(patch)?; "" } catch { EngineError { message } => message }
 }
 
-test "patch size: text files, with and without Git's header" {
-    let git = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
-    assert measure_patch(git)? == PatchSize { files: 1, unpacked: 0 }
-    let both = "$git--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n"
-    assert measure_patch(both)?.files == 2
-    assert measure_patch("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b")? == PatchSize { files: 1, unpacked: 0 }
+/// Whether `patch` is refused because of the form of its line `line`.
+priv fn foreign(patch: str, line: u64) -> bool {
+    size_error(patch) == "the patch is refused: line $line is not in the form that the engine writes"
+}
+
+const SIZE_TEXT: str = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+const SIZE_NONE: str = "literal 0\nHcmV?d00001\n\n"
+
+/// An entry with the binary part `part`.
+priv fn size_binary(part: str) -> str {
+    "diff --git a/x b/x\nindex 1..2 100644\nGIT binary patch\n$part"
+}
+
+test "patch size: what it counts" {
     assert measure_patch("")? == PatchSize { files: 0, unpacked: 0 }
+    assert measure_patch(SIZE_TEXT)? == PatchSize { files: 1, unpacked: 0 }
+    assert measure_patch("$SIZE_TEXT${size_binary("literal 12\nabc\n\nliteral 30\nabc\n\n")}")? == PatchSize { files: 2, unpacked: 42 }
 }
 
 test "patch size: too many files" {
-    let many = std.text.repeat("diff --git a/x b/x\n", MAX_PATCH_FILES)
+    let one = "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n"
+    let many = std.text.repeat(one, MAX_PATCH_FILES)
     assert size_error(many) == ""
-    many.push("diff --git a/x b/x\n")
+    many.push(one)
     assert size_error(many) == "the patch is refused: it changes more than 10000 files"
 }
 
 test "patch size: literal parts count with what they unpack to" {
-    assert measure_patch("literal 12\nabc\n\nliteral 30\nabc\n")?.unpacked == 42
-    assert size_error("literal 268435456\n") == ""
-    for big in ["literal 268435457\n", "literal 200000000\n\nliteral 200000000\n", "literal 999999999999999\n"] {
-        assert size_error(big) == "the patch is refused: its binary files unpack to more than 268435456 bytes"
+    assert size_error(size_binary("literal 268435456\nabc\n\n$SIZE_NONE")) == ""
+    for big in ["literal 268435457\nabc\n\n$SIZE_NONE", "literal 200000000\n\nliteral 200000000\n\n", "literal 999999999999999\n\n$SIZE_NONE"] {
+        assert size_error(size_binary(big)) == "the patch is refused: its binary files unpack to more than 268435456 bytes"
     }
-    for bad in ["literal \n", "literal -1\n", "literal +5\n", "literal 5x\n", "literal 9999999999999999\n", "delta 5"] {
-        assert size_error(bad).contains("can't be read")
+    for bad in ["literal \n", "literal -1\n", "literal +5\n", "literal 5x\n", "literal 9999999999999999\n", "delta 5", "literal 5\nabc\n"] {
+        assert size_error(size_binary(bad)).contains("can't be read")
     }
 }
 
 test "patch size: a delta counts with the file it makes" {
     // Made by Git, from a file of 60000 bytes to one of the same size.
-    let real = "GIT binary patch\ndelta 18\nacmaEGh55l1<_%vMnJX%*Hh*W#d;tJl*$$I9C\n\ndelta 18\nacmaEGh55l1<_%vMnHSv2*!-O_^92B4VhQ&E\n"
-    assert measure_patch(real)?.unpacked == 2 * (18 + 60000)
+    let real = "delta 18\nacmaEGh55l1<_%vMnJX%*Hh*W#d;tJl*$$I9C\n\ndelta 18\nacmaEGh55l1<_%vMnHSv2*!-O_^92B4VhQ&E\n\n"
+    assert measure_patch(size_binary(real))?.unpacked == 2 * (18 + 60000)
     for bad in ["delta 18\n!!\n", "delta 18\nacmaEGh55l1\n", "delta 18\nacmaEGh55l1<_%vMnJX%*Hh*W#d;tJl*$$I9 \n", "delta 18\n\n"] {
-        assert size_error(bad).contains("can't be read")
+        assert size_error(size_binary(bad)).contains("can't be read")
+    }
+}
+
+test "patch size: one name for each entry" {
+    let hunk = "@@ -1 +1 @@\n-a\n+b\n"
+    // Names that only look different or odd are fine.
+    for name in ["x", "x y", "x b/x", "d/ż", " "] {
+        assert size_error("diff --git a/$name b/$name\n--- a/$name\t\n+++ b/$name\n$hunk") == ""
+    }
+    for name in ["x\\ny", "q\\\"", "\\\\", "\\303\\274"] {
+        assert size_error("diff --git \"a/$name\" \"b/$name\"\n--- \"a/$name\"\n+++ \"b/$name\"\n$hunk") == ""
+    }
+    for names in [
+        "a/big b/c0", "a/x b/y", "a/x  b/x", "a/x\tb/x", "x x", "b/x a/x", "a/ b/", "a/x \"b/x\"", "\"a/x\" b/x", "\"a/x\" \"b/y\"", "\"a/x \"b/x",
+        "\"a/\\\" \"b/\\\"", "\"a/x\"y\" \"b/x\"y\"", "a/\"x b/\"x", "a/x\\ b/x\\", "a/x\ty b/x\ty", "a/x b/x ", "",
+    ] {
+        assert foreign("diff --git $names\nold mode 100644\nnew mode 100755\n", 1)
+    }
+    assert foreign("diff --git a/x b/x\n--- a/big\n+++ b/x\n$hunk", 2)
+    assert foreign("diff --git a/x b/x\n--- \"a/x\"\n+++ b/x\n$hunk", 2)
+    assert foreign("diff --git a/x b/x\n--- a/x\n+++ b/y\n$hunk", 3)
+    assert foreign("diff --git a/x b/x\n--- a/x\n+++ a/x\n$hunk", 3)
+}
+
+test "patch size: nothing between and around the entries" {
+    let start = "diff --git a/x b/x\n"
+    for line in [
+        "copy from big", "rename from big", "rename old big", "similarity index 100%", "Index: x", "", " ", "literal 5",
+        "Binary files a/x and b/x differ", "GIT binary patch ", "+++ b/x",
+    ] {
+        assert foreign("$start$line\n", 2)
+        assert foreign("$line\n$SIZE_TEXT", 1)
+        assert foreign("$SIZE_TEXT$line\n", 8)
+    }
+    assert foreign("$start@@ -1 +1 @@\n-a\n+b\n", 2)
+    // A file without its first line, as Git takes too.
+    assert foreign("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", 1)
+    assert foreign("$SIZE_TEXT--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n", 8)
+    assert foreign("${start}--- a/x\n", 3)
+    assert foreign("${start}--- a/x\n+++ b/x\n", 4)
+    assert foreign("${size_binary(SIZE_NONE)}${SIZE_TEXT}", 7)
+}
+
+test "patch size: a hunk ends where its counts say" {
+    let start = "diff --git a/x b/x\n--- a/x\n+++ b/x\n"
+    for hunk in [
+        "@@ -1,2 +1,2 @@ fn x\n--- a/y\n-diff --git a/y b/y\n+++ b/y\n+x\n", "@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n",
+        "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n", "@@ -1,2 +1 @@\n a\n-b\n@@ -9 +8 @@\n-c\n+d\n",
+        "@@ -1 +1 @@\n-a\n+b",
+    ] { assert size_error("$start$hunk") == "" }
+    // Too few lines, too many, a wrong one, and counts that can't be read.
+    assert foreign("$start@@ -1,2 +1 @@\n-a\n+b\n", 7)
+    assert foreign("$start@@ -1,2 +1 @@\n-a\n+b\ndiff --git a/big b/big\n", 7)
+    assert foreign("$start@@ -1 +1 @@\n-a\n+b\n+c\n", 7)
+    assert foreign("$start@@ -1 +1 @@\n-a\n-b\n", 6)
+    assert foreign("$start@@ -1 +1 @@\n\n", 5)
+    for bad in ["-0,0 +0,0 @@", "-1 +1", "-1 1 @@", "-+1 +1 @@", "-1,+1 +1 @@", "-1,1,1 +1 @@", "-1 +1x @@", "-1,9999999999999999 +1 @@"] {
+        assert foreign("$start@@ $bad\n-a\n+b\n", 4)
+    }
+}
+
+test "patch size: the entries that Git lists" {
+    check_entries("1\t0\ta\0-\t-\tb c\0")?
+    for (raw, why) in [("1\t0\ta\x000\t0\tb\x000\t0\ta\0", "a is in it more than once"), ("0\t0\ta\tb\0", "not a safe file name")] {
+        let said = try { check_entries(raw)?; "" } catch { EngineError { message } => message }
+        assert said.contains(why)
     }
 }
 
