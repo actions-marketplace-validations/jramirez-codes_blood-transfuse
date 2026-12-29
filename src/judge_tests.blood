@@ -1,0 +1,417 @@
+namespace transfuse
+
+/// One test of a made-up report. An empty `stop` means it has no observation.
+priv struct JudgeSpec {
+    name: str
+    stop: str
+    detail: str = ""
+    refusal: str = ""
+}
+
+priv fn judge_pass(name: str) -> JudgeSpec {
+    JudgeSpec { name: name.clone(), stop: "Complete" }
+}
+
+priv fn judge_fail(name: str, detail: str) -> JudgeSpec {
+    JudgeSpec { name: name.clone(), stop: "Failed", detail: detail.clone() }
+}
+
+priv fn judge_slow(name: str) -> JudgeSpec {
+    JudgeSpec { name: name.clone(), stop: "Timeout", detail: "case timed out after 300 ms" }
+}
+
+priv fn judge_refuse(name: str, why: str) -> JudgeSpec {
+    JudgeSpec { name: name.clone(), stop: "", refusal: why.clone() }
+}
+
+priv fn judge_quote(text: str) -> str {
+    std.json.encode(text.clone())
+}
+
+priv fn judge_entry(name: str, why: str) -> str {
+    "{\"name\":${judge_quote(name)},\"why\":${judge_quote(why)}}"
+}
+
+/// The exit code `blood test` gives these tests.
+priv fn judge_code(tests: Vec<JudgeSpec>) -> u64 {
+    if tests.is_empty() {
+        return 2
+    }
+    for spec in tests {
+        if spec.stop != "Complete" {
+            return 2
+        }
+    }
+    0
+}
+
+/// The report `blood --json test` prints for these tests.
+priv fn judge_json_text(tests: Vec<JudgeSpec>) -> str {
+    let choices: Vec<str> = []
+    let refusals: Vec<str> = []
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for spec in tests {
+        let observation = "null"
+        if spec.stop != "" {
+            observation = "{\"stop\":${judge_quote(spec.stop)},\"detail\":${judge_quote(spec.detail)},\"ran\":1}"
+        }
+        if spec.stop == "Complete" && spec.refusal == "" {
+            passed += 1
+        }
+        if spec.stop != "" && spec.stop != "Complete" {
+            failed += 1
+        }
+        if spec.refusal != "" {
+            refusals.push(judge_entry(spec.name, spec.refusal))
+        }
+        choices.push("{\"name\":${judge_quote(spec.name)},\"refusal\":${judge_quote(spec.refusal)},\"observation\":$observation,\"cached\":false}")
+    }
+    if tests.is_empty() {
+        refusals.push(judge_entry("", "no matching tests"))
+    }
+    let all = std.text.join(choices, ",")
+    let refused = std.text.join(refusals, ",")
+    "{\"route\":\"query-v2\",\"choices\":[$all],\"exclusions\":[],\"refusals\":[$refused],\"picked\":${tests.len()},\"passed\":$passed,\"failed\":$failed,\"skipped\":0,\"refused\":${refusals.len()},\"omitted\":0,\"ok\":false,\"exit_code\":${judge_code(tests)}}"
+}
+
+priv fn judge_ran(outcome: Outcome, stdout: str, stderr: str) -> Ran {
+    Ran { outcome: outcome.clone(), stdout: std.bytes.of_str(stdout), stderr: std.bytes.of_str(stderr) }
+}
+
+priv fn judge_exit(code: u64, stdout: str, stderr: str) -> Ran {
+    judge_ran(.Exited(code), stdout, stderr)
+}
+
+priv fn judge_suite(tests: Vec<JudgeSpec>) -> Ran {
+    judge_exit(judge_code(tests), judge_json_text(tests), "")
+}
+
+priv fn judge_names(failures: Vec<Failure>) -> str {
+    let names = [failure.test_name.clone().unwrap_or("*") for failure in failures]
+    std.text.join(names, ",")
+}
+
+priv fn judge_summary(c: Comparison) -> str {
+    "new=${judge_names(c.failures.new)} old=${judge_names(c.failures.already_failing)} fixed=${judge_names(c.failures.fixed)} unjudged=${judge_names(c.failures.not_judged)}"
+}
+
+priv fn judge_nothing() -> str {
+    "new= old= fixed= unjudged="
+}
+
+test "judge: whole command, good and bad" {
+    let good = judge_exit(0, "", "")
+    let bad = judge_exit(1, "out", "  err\n")
+    let same = compare_whole("check", good, good, "a note")
+    assert judge_summary(same) == judge_nothing()
+    assert same.command == "check"
+    assert same.method == .WholeCommand
+    assert same.note == "a note"
+
+    let broke = compare_whole("check", good, bad, "")
+    assert judge_summary(broke) == "new=* old= fixed= unjudged="
+    assert broke.failures.new[0].detail == "err"
+    assert broke.failures.new[0].command == "check"
+
+    let still = compare_whole("check", bad, bad, "")
+    assert judge_summary(still) == "new= old=* fixed= unjudged="
+
+    let mended = compare_whole("check", bad, good, "")
+    assert judge_summary(mended) == "new= old= fixed=* unjudged="
+    assert mended.failures.fixed[0].detail == "err"
+}
+
+test "judge: whole command takes stdout when stderr is blank" {
+    let c = compare_whole("check", judge_exit(0, "", ""), judge_exit(1, "on stdout\n", " \n"), "")
+    assert c.failures.new[0].detail == "on stdout"
+}
+
+test "judge: whole command that could not be judged" {
+    let good = judge_exit(0, "", "")
+    let bad = judge_exit(1, "", "boom")
+    let slow = judge_ran(.TimedOut, "", "")
+    let killed = judge_ran(.Signalled(9), "", "")
+    let missing = judge_ran(.CouldNotRun("no such file"), "", "")
+
+    let timeout = compare_whole("check", good, slow, "")
+    assert judge_summary(timeout) == "new= old= fixed= unjudged=*"
+    assert timeout.failures.not_judged[0].detail == "with the new compiler: it timed out"
+    assert compare_whole("check", bad, killed, "").failures.not_judged[0].detail == "with the new compiler: it was stopped by signal 9"
+    assert compare_whole("check", slow, missing, "").failures.not_judged[0].detail == "with the new compiler: it could not run: no such file"
+    assert compare_whole("check", good, judge_exit(127, "", ""), "").failures.not_judged[0].detail == "with the new compiler: it could not run: exit code 127"
+    assert judge_summary(compare_whole("check", bad, judge_exit(126, "", ""), "")) == "new= old= fixed= unjudged=*"
+
+    let unclear = compare_whole("check", slow, bad, "")
+    assert judge_summary(unclear) == "new= old= fixed= unjudged=*"
+    assert unclear.failures.not_judged[0].detail == "it fails with the new compiler, and with the old compiler: it timed out"
+
+    assert judge_summary(compare_whole("check", slow, good, "")) == judge_nothing()
+    assert judge_summary(compare_whole("check", judge_exit(127, "", ""), good, "")) == judge_nothing()
+}
+
+test "judge: a project without tests" {
+    let none = judge_suite([])
+    assert has_no_tests(none)
+    assert !has_no_tests(judge_suite([judge_pass("a")]))
+    assert !has_no_tests(judge_ran(.TimedOut, judge_json_text([]), ""))
+    assert !has_no_tests(judge_exit(2, "nonsense", ""))
+
+    assert judge_summary(compare_whole("test", none, none, "")) == judge_nothing()
+    // Only `test` reads the report.
+    assert judge_summary(compare_whole("check", none, none, "")) == "new= old=* fixed= unjudged="
+
+    let both = compare_tests(none, none)
+    assert both.method == .SingleTests
+    assert both.note == ""
+    assert both.command == "test"
+    assert judge_summary(both) == judge_nothing()
+}
+
+test "judge: tests are compared one by one" {
+    let before = judge_suite([
+        judge_pass("breaks"),
+        judge_fail("stays", "old stays"),
+        judge_fail("mended", "was broken"),
+        judge_pass("fine"),
+    ])
+    let after = judge_suite([
+        judge_fail("added", "new test fails"),
+        judge_pass("added_fine"),
+        judge_fail("breaks", "now broken"),
+        judge_fail("stays", "new stays"),
+        judge_pass("mended"),
+        judge_pass("fine"),
+    ])
+    let c = compare_tests(before, after)
+    assert c.method == .SingleTests
+    assert judge_summary(c) == "new=added,breaks old=stays fixed=mended unjudged="
+    assert c.failures.new[1].detail == "now broken"
+    assert c.failures.new[1].command == "test"
+    assert c.failures.already_failing[0].detail == "new stays"
+    assert c.failures.fixed[0].detail == "was broken"
+}
+
+test "judge: a refused test is a failed one" {
+    let c = compare_tests(judge_suite([judge_pass("a")]), judge_suite([judge_refuse("a", "[check] rejected")]))
+    assert judge_summary(c) == "new=a old= fixed= unjudged="
+    assert c.failures.new[0].detail == "[check] rejected"
+}
+
+test "judge: test timeouts are never a pass" {
+    let timed = judge_suite([judge_slow("a")])
+    let passing = judge_suite([judge_pass("a")])
+    let failing = judge_suite([judge_fail("a", "boom")])
+
+    let after = compare_tests(passing, timed)
+    assert judge_summary(after) == "new= old= fixed= unjudged=a"
+    assert after.failures.not_judged[0].detail == "case timed out after 300 ms"
+    assert judge_summary(compare_tests(failing, timed)) == "new= old= fixed= unjudged=a"
+    assert judge_summary(compare_tests(timed, timed)) == "new= old= fixed= unjudged=a"
+    assert judge_summary(compare_tests(judge_suite([]), timed)) == "new= old= fixed= unjudged=a"
+
+    let before = compare_tests(timed, failing)
+    assert judge_summary(before) == "new= old= fixed= unjudged=a"
+    assert before.failures.not_judged[0].detail == "it timed out or was not finished with the old compiler, and fails with the new one: boom"
+    assert judge_summary(compare_tests(timed, passing)) == judge_nothing()
+}
+
+test "judge: a test with no observation and no refusal is unknown" {
+    let lost = judge_suite([JudgeSpec { name: "a", stop: "" }])
+    assert judge_summary(compare_tests(judge_suite([judge_pass("a")]), lost)) == "new= old= fixed= unjudged=a"
+}
+
+test "judge: tests that did not run with the new compiler" {
+    let before = judge_suite([judge_pass("kept"), judge_fail("z", "x"), judge_pass("y"), judge_slow("w")])
+    let after = judge_suite([judge_pass("kept")])
+    let c = compare_tests(before, after)
+    assert judge_summary(c) == "new= old= fixed= unjudged=z,y,w"
+    assert c.failures.not_judged[0].detail == "it did not run with the new compiler"
+    assert judge_summary(compare_tests(before, judge_suite([]))) == "new= old= fixed= unjudged=kept,z,y,w"
+}
+
+test "judge: a run that did not finish is compared whole" {
+    let passing = judge_suite([judge_pass("a")])
+    let note = "a run did not finish, so single tests could not be compared"
+
+    let slow = compare_tests(passing, judge_ran(.TimedOut, "", ""))
+    assert slow.method == .WholeCommand
+    assert slow.note == note
+    assert judge_summary(slow) == "new= old= fixed= unjudged=*"
+
+    assert compare_tests(judge_ran(.Signalled(11), "", ""), passing).note == note
+    assert compare_tests(passing, judge_exit(127, "", "not found")).note == note
+    assert compare_tests(judge_exit(126, "", ""), passing).note == note
+    assert compare_tests(judge_ran(.CouldNotRun("gone"), "", ""), passing).note == note
+}
+
+test "judge: output that can't be read test by test" {
+    let passing = judge_suite([judge_pass("a")])
+    let garbage = judge_exit(1, "not json", "")
+
+    let new = compare_tests(passing, garbage)
+    assert new.method == .WholeCommand
+    assert new.note == "with the new compiler, its output could not be read test by test"
+    assert judge_summary(new) == "new=* old= fixed= unjudged="
+    assert new.failures.new[0].detail == "not json"
+    assert compare_tests(garbage, passing).note == "with the old compiler, its output could not be read test by test"
+    assert compare_tests(garbage, judge_exit(2, "{}", "")).note == "with the new compiler, its output could not be read test by test"
+}
+
+test "judge: invalid UTF-8 in the output" {
+    let passing = judge_suite([judge_pass("a")])
+    let stdout = std.bytes.of_str(judge_json_text([judge_pass("X")]))
+    for byte in mut stdout {
+        if byte == 'X' {
+            byte = 255
+        }
+    }
+    let broken = Ran { outcome: .Exited(0), stdout }
+    assert !has_no_tests(broken)
+    assert compare_tests(passing, broken).note == "with the new compiler, its output could not be read test by test"
+    assert readable_test_output(broken).contains("�")
+    let work = manual_work(broken)
+    assert work.len() == 1
+}
+
+test "judge: two tests with one name" {
+    let twice = judge_suite([judge_pass("a"), judge_pass("b"), judge_pass("a")])
+    let c = compare_tests(judge_suite([judge_pass("a")]), twice)
+    assert c.method == .WholeCommand
+    assert c.note == "with the new compiler, two tests have the same name"
+}
+
+test "judge: counts that do not add up" {
+    let passing = judge_suite([judge_pass("a")])
+    let good = judge_json_text([judge_pass("a")])
+    let wrong = [
+        ("\"omitted\":0", "\"omitted\":1"),
+        ("\"picked\":1", "\"picked\":2"),
+        ("\"passed\":1", "\"passed\":0"),
+        ("\"failed\":0", "\"failed\":1"),
+        ("\"refused\":0", "\"refused\":1"),
+        ("\"exit_code\":0", "\"exit_code\":2"),
+    ]
+    for pair in wrong {
+        let report = good.replace(pair.0, pair.1)
+        assert report != good
+        let c = compare_tests(passing, judge_exit(0, report, ""))
+        assert c.note == "with the new compiler, the counts in its output do not add up"
+    }
+}
+
+test "judge: code that does not load with the new compiler" {
+    let report = "{\"choices\":[],\"exclusions\":[],\"refusals\":[{\"name\":\"request\",\"why\":\"[load] rejected it\"}],\"picked\":0,\"passed\":0,\"failed\":0,\"skipped\":0,\"refused\":1,\"omitted\":0,\"exit_code\":2}"
+    let c = compare_tests(judge_suite([judge_pass("a"), judge_pass("b")]), judge_exit(2, report, ""))
+    assert c.method == .WholeCommand
+    assert c.note == "with the new compiler, the tests could not be loaded"
+    assert judge_summary(c) == "new=* old= fixed= unjudged="
+    assert c.failures.new[0].detail == "passed=0 failed=0 skipped=0 refused=1\n[load] rejected it"
+}
+
+test "judge: names with odd characters" {
+    let names = ["app.a \"quoted\" one", "app.line\nbreak", "app.é ☃ $$x", "", "app.back\\slash"]
+    let before = judge_suite([judge_pass(name) for name in names])
+    let after = judge_suite([judge_fail(name, "x") for name in names])
+    let c = compare_tests(before, after)
+    assert c.method == .SingleTests
+    assert c.failures.new.len() == names.len()
+    for i in 0..names.len() {
+        assert c.failures.new[i].test_name == .Some(names[i].clone())
+    }
+}
+
+test "judge: many tests keep the order of the run" {
+    let tests = [judge_pass("t${(i * 37) % 101}") for i in 0..101]
+    let broken = [judge_fail("t${(i * 37) % 101}", "x") for i in 0..101]
+    let c = compare_tests(judge_suite(tests), judge_suite(broken))
+    assert c.failures.new.len() == 101
+    assert c.failures.new[1].test_name == .Some("t37")
+    assert c.failures.not_judged.is_empty()
+}
+
+test "judge: readable test output" {
+    let ran = judge_suite([
+        judge_pass("ok"),
+        judge_fail("bad", "  it broke \n"),
+        judge_refuse("no", "refused because"),
+        judge_slow("late"),
+    ])
+    assert readable_test_output(ran) == "passed=1 failed=2 skipped=0 refused=1\nbad: failed\nit broke\nno: refused\nrefused because\nlate: timeout\ncase timed out after 300 ms"
+    assert readable_test_output(judge_exit(1, "out", "err\n")) == "err\nout"
+}
+
+test "judge: long details are cut on a character boundary" {
+    let long = "é".repeat(3000)
+    let c = compare_whole("check", judge_exit(0, "", ""), judge_exit(1, "", long), "")
+    let detail = c.failures.new[0].detail.clone()
+    // 3997 bytes would split an `é`, so one byte less is kept before the 3 of `…`.
+    assert detail.len() == 3999
+    assert detail == "${"é".repeat(1998)}…"
+
+    let exact = "a".repeat(4000)
+    assert compare_whole("check", judge_exit(0, "", ""), judge_exit(1, "", exact), "").failures.new[0].detail == exact
+
+    let tests = compare_tests(judge_suite([judge_pass("a")]), judge_suite([judge_fail("a", long)]))
+    assert tests.failures.new[0].detail == detail
+}
+
+test "judge: manual work from notes" {
+    let ran = judge_exit(0, "{\"ok\":true,\"applied\":true,\"files\":[],\"notes\":[{\"path\":\"app.blood\",\"line\":3,\"col\":30,\"symbol\":\"std.log.parse_traceparent\",\"message\":\"now takes more\"},{}]}", "")
+    let work = manual_work(ran)
+    assert work.len() == 2
+    assert work[0] == ManualWork { path: "app.blood", line: 3, column: 30, symbol: "std.log.parse_traceparent", message: "now takes more" }
+    assert work[1] == ManualWork { message: "" }
+    assert manual_work(judge_exit(0, "{\"ok\":true}", "")).is_empty()
+}
+
+test "judge: manual work from the lists" {
+    let ran = judge_exit(0, "{\"ok\":true,\"blocked\":[{\"path\":\"a.blood\",\"line\":1,\"col\":2,\"symbol\":\"s\",\"message\":\"m\",\"why\":\"not this\"}],\"blocked_callers\":[{\"why\":\"w\",\"reason\":\"not this\"}],\"skipped\":[{\"reason\":\"r\"}],\"skipped_busy\":[\"busy.blood\"],\"skipped_fns\":[{\"other\":1}],\"deferred\":[7]}", "")
+    let work = manual_work(ran)
+    assert work.len() == 6
+    assert work[0] == ManualWork { path: "a.blood", line: 1, column: 2, symbol: "s", message: "blocked: m" }
+    assert work[1].message == "blocked callers: w"
+    assert work[2].message == "skipped: r"
+    assert work[3].message == "skipped busy: busy.blood"
+    assert work[4].message == "skipped fns: {\"other\":1}"
+    assert work[5].message == "deferred: 7"
+    assert manual_work(judge_exit(0, "{\"ok\":true,\"skipped\":0,\"deferred\":{}}", "")).is_empty()
+}
+
+test "judge: a failed rewrite" {
+    let ran = judge_exit(1, "{\"ok\":false,\"error\":\"resolve_failed\",\"message\":\"[load] rejected it\",\"committed\":[]}", "")
+    let work = manual_work(ran)
+    assert work.len() == 1
+    assert work[0].message == "blood rewrite failed: [load] rejected it"
+}
+
+test "judge: a rewrite without a readable result" {
+    let unreadable = "blood rewrite gave no readable result, so check its changes by hand"
+    assert manual_work(judge_exit(0, " \n", "")).is_empty()
+    for ran in [judge_exit(1, "", ""), judge_exit(0, "nonsense", ""), judge_exit(0, "[1]", "")] {
+        let work = manual_work(ran)
+        assert work.len() == 1
+        assert work[0].message == unreadable
+    }
+}
+
+test "judge: a rewrite that did not finish" {
+    for outcome in [Outcome.TimedOut, .Signalled(9), .CouldNotRun("gone")] {
+        let work = manual_work(judge_ran(outcome, "{\"ok\":true}", ""))
+        assert work.len() == 1
+        assert work[0].message == "blood rewrite did not finish, so its changes may be incomplete"
+    }
+}
+
+test "judge: manual work stops at 500 items" {
+    let many = std.text.join(["\"x\"" for _ in 0..600], ",")
+    let work = manual_work(judge_exit(1, "{\"ok\":false,\"message\":\"m\",\"notes\":[$many],\"skipped\":[$many]}", ""))
+    assert work.len() == 500
+    assert work[0].message == "blood rewrite failed: m"
+}
+
+test "judge: text after the JSON makes it unreadable" {
+    let ran = judge_exit(0, "${judge_json_text([judge_pass("a")])}\ngarbage", "")
+    assert compare_tests(judge_suite([judge_pass("a")]), ran).note == "with the new compiler, its output could not be read test by test"
+    assert manual_work(judge_exit(0, "{\"ok\":true} x", "")).len() == 1
+}
