@@ -207,7 +207,14 @@ priv fn upgrade_in(work: str, options: Options, project: str, out: str) -> Repor
         report.comparisons.push(ComparisonReport { command: c.command.clone(), method: c.method, note: c.note.clone() })
         add_failures(mut report.failures, c.failures)
     }
-    report.manual_work = manual_work(rewrite.ran)
+    for item in manual_work(rewrite.ran) {
+        report.manual_work.push(ManualWork {
+            path: shorten(item.path, MAX_OUTPUT),
+            symbol: shorten(item.symbol, MAX_OUTPUT),
+            message: shorten(item.message, MAX_OUTPUT),
+            ..item
+        })
+    }
     for name in changes.outside {
         report.manual_work.push(ManualWork {
             path: "$name",
