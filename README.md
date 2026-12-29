@@ -44,8 +44,8 @@ It does the mechanical part of an upgrade and lists the rest. Expect to finish t
 We tried it on eight public projects, going from Blood 0.0.21–0.0.25 to 0.0.26:
 
 - None came out ready to merge without any manual work.
-- Adding missing dependency entries is newer than most of these trials. So far it made `blood check` pass on two of three
-  projects. The third also needs powers for some packages, which the bot never grants.
+- We tried adding missing dependency entries on the four projects that needed it. `blood check` then passed on two. The other
+  two still failed, in part because some packages need powers, which the bot never grants.
 
 So the first pull request will probably be a draft. It shows the checks and tests before and after, the new failures and
 what is left to do by hand. Read all of its changes before you merge, also when everything passes: it knows only what the
