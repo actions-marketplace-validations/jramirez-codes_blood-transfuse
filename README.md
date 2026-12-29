@@ -145,6 +145,7 @@ failures are sorted like the others. `blood` is the compiler being tested, also 
   characters that a shell would treat specially, such as `|`, `>`, `&`, `$`, `*` or `#`, are refused outside single quotes (most
   of them are fine in double quotes, but not `$`, `` ` ``, `\` and `!`). For more, put a script in your repository and name it here, such as `./tools/verify.sh`.
 - **Files they write never end up in the pull request.**
+- **Put no secrets in them.** The commands, and the output of one that fails, are shown in the pull request and the results.
 - They get the same small environment without tokens as the `blood` commands, and run only in the read-only `upgrade` job, never
   in `publish`.
 - Each one adds up to 2 times `timeout` to the job: raise the job's `timeout-minutes` [to match](#inputs).

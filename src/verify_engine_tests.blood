@@ -261,3 +261,28 @@ test "verify engine: nothing changes without verify commands" {
         assert !result(b, "report.json")?.contains("verify")
     }
 }
+
+test "verify engine: publish accepts what an upgrade with verify commands writes" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        verify_script(b, "probe.sh", r#"[ "$1" = 'a b' ] || exit 9; echo '``` @someone </details>'; blood build x"#)?
+        b.options.verify = parse_verify("./probe.sh 'a b'\n\nblood build \"last one\"\n")?
+        assert run_upgrade(b.options)?.status == .Clean
+        let good = parse_report(result(b, "report.json")?)?
+        assert good.status == .Clean && good.commands.len() == 13
+        assert good.commands[3].command == "verify: ./probe.sh 'a b'"
+        assert pr_body(good) == result(b, "pr_body.md")?
+
+        // The first fails, so the second is not run.
+        on(b, "0.0.10", "build", "exit 3")?
+        assert run_upgrade(b.options)?.status == .NeedsWork
+        let bad = parse_report(result(b, "report.json")?)?
+        assert names(bad.failures.new) == "verify: ./probe.sh 'a b':whole"
+        assert names(bad.failures.not_judged) == "verify: blood build \"last one\":whole"
+        let body = result(b, "pr_body.md")?
+        assert body.contains("before: passed, after: failed (exit 3)") && body.contains("before: passed, after: not run")
+        assert !report_check_outside(body).contains("someone")
+    }
+}
