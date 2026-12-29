@@ -39,7 +39,8 @@ Action only downloads its prebuilt binary and runs it.
    or a command stopped at loading packages, there is no baseline: later failures are "not judged".
 4. With the new compiler, in this order: `blood pkg update`, `blood pkg fetch`,
    `blood rewrite --to NEW --from OLD --apply --allow-dirty`, `blood lint --fix`.
-5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed.
+5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed. What failed
+   before and now stops at loading packages is "not judged".
    A timeout or a tool that could not run is "not judged", never a pass.
 6. Write a patch, a JSON report and a PR body.
 
@@ -49,7 +50,8 @@ Action only downloads its prebuilt binary and runs it.
 - `blood pkg update` goes before `blood rewrite`: stale lock refs make the rewrite fail.
 - With an empty HOME, `blood check` and `blood test` can stop at package.lock before looking at the
   code. `blood pkg fetch` downloads the packages. Without a package.lock it exits with 1 and
-  "manifest missing: package.lock", which is fine.
+  "pkg: manifest missing: package.lock", which is fine. In a member of a workspace it names the lock
+  file of the workspace's root, such as "../package.lock".
 - `blood rewrite --to` bumps the `toolchain:` pin itself, but holds it if a step was deferred or
   skipped. `--apply` needs a clean Git tree unless `--allow-dirty` is given.
 - `blood rewrite` does not run on Windows. Blood needs Clang 16+ on Linux.

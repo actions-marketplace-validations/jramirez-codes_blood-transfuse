@@ -112,7 +112,10 @@ pub fn compare_whole(command: str, before: Ran, after: Ran, note: str) -> Compar
             match old {
                 .Good => failures.new.push(judge_failure(command, .None, judge_output(command, after))),
                 .Bad => {
-                    if command == "test" {
+                    if stopped_before_code(command, after) is .Some(line) {
+                        let detail = "it failed with the old compiler, and the new one stopped before the code: $line"
+                        failures.not_judged.push(judge_failure(command, .None, detail))
+                    } else if command == "test" {
                         let detail = "it failed with both compilers and the single tests could not be compared:\n${judge_output(command, after)}"
                         failures.not_judged.push(judge_failure(command, .None, detail))
                     } else {
