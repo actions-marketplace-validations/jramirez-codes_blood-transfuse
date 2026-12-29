@@ -1,0 +1,315 @@
+namespace transfuse
+
+priv fn results_test_command(phase: Phase, command: str) -> CommandReport {
+    CommandReport {
+        phase,
+        command: command.clone(),
+        toolchain: "0.0.10",
+        outcome: "exited",
+        exit_code: .Some(0),
+        ok: true,
+        duration_ms: 1,
+        output: "",
+    }
+}
+
+priv fn results_test_clean() -> Report {
+    Report {
+        status: .Clean,
+        from: "0.0.9",
+        to: "0.0.10",
+        project: ".",
+        commands: [
+            results_test_command(.Before, "check"), results_test_command(.Before, "test"),
+            results_test_command(.Upgrade, "pkg update"), results_test_command(.Upgrade, "rewrite"),
+            results_test_command(.Upgrade, "lint --fix"), results_test_command(.After, "check"),
+            results_test_command(.After, "test"),
+        ],
+    }
+}
+
+priv fn results_test_current() -> Report {
+    Report { status: .UpToDate, from: "0.0.10", to: "0.0.10", project: "." }
+}
+
+/// Why `text` is refused, or "" when it is accepted.
+priv fn results_test_why(text: str) -> str {
+    try {
+        let _ = parse_report(text)?
+        ""
+    } catch {
+        EngineError { message } => message
+    }
+}
+
+priv fn results_test_refused(report: Report) -> str {
+    results_test_why(report_json(report))
+}
+
+priv fn results_test_unusable(why: str) -> bool {
+    why.starts_with("report.json is not usable: ")
+}
+
+test "results: valid reports are accepted" {
+    assert results_test_refused(results_test_clean()) == ""
+    assert results_test_refused(results_test_current()) == ""
+    let work = results_test_clean()
+    work.status = .NeedsWork
+    work.pin_held = true
+    assert results_test_refused(work) == ""
+    let newer = results_test_current()
+    newer.from = "0.0.11"
+    assert results_test_refused(newer) == ""
+    assert parse_report(report_json(results_test_clean()))?.status == .Clean
+}
+
+test "results: only the exact text this program writes" {
+    let text = report_json(results_test_clean())
+    let exact = "report.json is not usable: it is not exactly what this version of blood-transfuse writes"
+    let unknown = text.replace("\"status\"", "\"extra\": 1,\n  \"status\"")
+    let repeated = text.replace("\"status\": \"clean\"", "\"status\": \"clean\",\n  \"status\": \"clean\"")
+    let reformatted = text.replace("\n", "")
+    for changed in [move unknown, move repeated, move reformatted] {
+        assert changed != text
+        assert results_test_unusable(results_test_why(changed))
+    }
+    assert results_test_why(text.replace("\n", "")) == exact
+    assert results_test_unusable(results_test_why("not json"))
+    assert results_test_unusable(results_test_why(""))
+}
+
+test "results: tool, schema and versions" {
+    let tool = results_test_clean()
+    tool.tool = "other"
+    assert results_test_unusable(results_test_refused(tool))
+    let schema = results_test_clean()
+    schema.schema_version = 2
+    assert results_test_unusable(results_test_refused(schema))
+    for bad in ["v0.0.9", "0.0.9\n@me", "0.0", "0.0.9-rc.1"] {
+        let report = results_test_clean()
+        report.from = bad.clone()
+        let why = results_test_refused(report)
+        assert why == "report.json is not usable: `from` is not a version"
+        let report = results_test_clean()
+        report.to = bad.clone()
+        assert results_test_refused(report) == "report.json is not usable: `to` is not a version"
+    }
+    let backwards = results_test_clean()
+    backwards.from = "0.0.11"
+    assert results_test_unusable(results_test_refused(backwards))
+    let older = results_test_current()
+    older.from = "0.0.9"
+    assert results_test_unusable(results_test_refused(older))
+}
+
+test "results: up_to_date lists no work" {
+    let commands = results_test_current()
+    commands.commands.push(results_test_command(.Before, "check"))
+    assert results_test_unusable(results_test_refused(commands))
+    let manual = results_test_current()
+    manual.manual_work.push(ManualWork { message: "x" })
+    assert results_test_unusable(results_test_refused(manual))
+    let compared = results_test_current()
+    compared.comparisons.push(ComparisonReport { command: "test", method: .SingleTests, note: "" })
+    assert results_test_unusable(results_test_refused(compared))
+    let failed = results_test_current()
+    failed.failures.fixed.push(Failure { command: "test" })
+    assert results_test_unusable(results_test_refused(failed))
+}
+
+test "results: a status may not claim more than the report shows" {
+    let mismatch = "report.json is not usable: its status does not match its contents"
+    let failed = results_test_clean()
+    failed.commands[6].ok = false
+    failed.commands[6].exit_code = .Some(1)
+    assert results_test_refused(failed) == mismatch
+    let held = results_test_clean()
+    held.pin_held = true
+    assert results_test_refused(held) == mismatch
+    let new = results_test_clean()
+    new.failures.new.push(Failure { command: "test" })
+    assert results_test_refused(new) == mismatch
+    let fine = results_test_clean()
+    fine.status = .NeedsWork
+    assert results_test_refused(fine) == mismatch
+}
+
+test "results: the commands and their outcomes" {
+    let wrong = "report.json is not usable: the commands are not the ones an upgrade runs"
+    let missing = results_test_clean()
+    let _ = missing.commands.pop()?
+    assert results_test_refused(missing) == wrong
+    let reordered = results_test_clean()
+    reordered.commands[0].command = "test"
+    reordered.commands[1].command = "check"
+    assert results_test_refused(reordered) == wrong
+    let phase = results_test_clean()
+    phase.commands[0].phase = .After
+    assert results_test_refused(phase) == wrong
+
+    let timed = results_test_clean()
+    timed.status = .NeedsWork
+    timed.commands[6].outcome = "timed_out"
+    timed.commands[6].ok = false
+    assert results_test_unusable(results_test_refused(timed))
+    timed.commands[6].exit_code = .None
+    assert results_test_refused(timed) == ""
+    timed.commands[6].ok = true
+    assert results_test_unusable(results_test_refused(timed))
+
+    let unknown = results_test_clean()
+    unknown.commands[0].outcome = "passed"
+    assert results_test_unusable(results_test_refused(unknown))
+    let silent = results_test_clean()
+    silent.commands[0].exit_code = .None
+    assert results_test_unusable(results_test_refused(silent))
+}
+
+priv fn results_test_entry(old: str, new: str, name: str) -> str {
+    ":$old $new aaaaaaa bbbbbbb M\0$name\0"
+}
+
+priv fn results_test_file(name: str) -> str {
+    results_test_entry("100644", "100644", name)
+}
+
+/// Why the list is refused, or "" when it is accepted.
+priv fn results_test_changes(raw: str, prefix: str) -> str {
+    try {
+        let _ = check_changes(raw, prefix)?
+        ""
+    } catch {
+        EngineError { message } => message
+    }
+}
+
+test "results: changed files that pass, in order" {
+    let raw = results_test_file("a b.blood")
+    raw.push(results_test_entry("000000", "100755", "dir/żółć.blood"))
+    raw.push(results_test_entry("100644", "000000", ".gitignore"))
+    for name in [".gitattributes", ".githubx", "x.git", "git~2"] {
+        raw.push(results_test_file(name))
+    }
+    let names = check_changes(raw, "")?
+    assert std.text.join(names, "|") == "a b.blood|dir/żółć.blood|.gitignore|.gitattributes|.githubx|x.git|git~2"
+    assert results_test_changes(results_test_file("app/x"), "app") == ""
+}
+
+test "results: a list of the wrong shape" {
+    let refused = "the patch is refused: "
+    assert results_test_changes("", "") == "${refused}it changes nothing"
+    let wrong = "${refused}the list of changes does not have the expected shape"
+    assert results_test_changes(":100644 100644 a b M\0", "") == wrong
+    assert results_test_changes(":100644 100644 a b M\0x", "") == wrong
+    assert results_test_changes("100644 100644 a b M\0x\0", "") == wrong
+    assert results_test_changes(":100644 100644 a M\0x\0", "") == wrong
+    assert results_test_changes("${results_test_file("x")}y\0", "") == wrong
+}
+
+test "results: modes that are refused" {
+    let refused = "the patch is refused: "
+    assert results_test_changes(results_test_entry("000000", "120000", "l"), "") == "${refused}l is a symbolic link"
+    assert results_test_changes(results_test_entry("120000", "000000", "l"), "") == "${refused}l is a symbolic link"
+    assert results_test_changes(results_test_entry("000000", "160000", "m"), "")
+        == "${refused}m is a Git repository of its own"
+    assert results_test_changes(results_test_entry("100644", "100664", "f"), "")
+        == "${refused}f has the unexpected mode 100664"
+}
+
+test "results: names that are refused" {
+    for name in ["", "/etc/passwd", "a\\b", "a\nb", "a\tb", "a\u{7f}b", "a//b", "a/", "./a", "a/../b", ".."] {
+        let why = results_test_changes(results_test_file(name), "")
+        assert why.starts_with("the patch is refused: ")
+        assert !why.contains("\n")
+    }
+    for name in [".git/config", "sub/.git/config", ".GitHub/workflows/x.yml", ".github", ".git /x", ".github./x", "GIT~1/x", ".git. ./x"] {
+        assert results_test_changes(results_test_file(name), "").ends_with(" is in .git or .github")
+    }
+}
+
+test "results: the project's folder" {
+    assert results_test_changes(results_test_file("app2/x"), "app") == "the patch is refused: app2/x is outside the project"
+    assert results_test_changes(results_test_file("app"), "app") == "the patch is refused: app is outside the project"
+}
+
+test "results: one bad entry refuses all" {
+    let raw = results_test_file("a")
+    raw.push(results_test_file(".git/config"))
+    raw.push(results_test_file("b"))
+    assert results_test_changes(raw, "") == "the patch is refused: .git/config is in .git or .github"
+}
+
+/// Why reading the folder `dir` fails, or "" when it works.
+priv fn results_test_read(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = read_results(dir)?
+        ""
+    } catch {
+        EngineError { message } => message
+    }
+}
+
+priv fn results_test_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(std.path.join(dir, name), std.bytes.of_str(text))?
+}
+
+test "results: reading the folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("results")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}"
+        results_test_write(dir, "report.json", report_json(results_test_clean()))?
+        results_test_write(dir, "changes.patch", "diff\n")?
+        let results = read_results(dir)?
+        assert results.report.status == .Clean
+        assert std.text.from_utf8_lossy(results.patch.view_of()) == "diff\n"
+
+        results_test_write(dir, "report.json", report_json(results_test_current()))?
+        assert results_test_read(dir) == "report.json says up_to_date, but changes.patch is not empty"
+        results_test_write(dir, "changes.patch", "")?
+        assert results_test_read(dir) == ""
+
+        std.sys.Fs.write(std.path.join(dir, "report.json"), [255, 254])?
+        assert results_test_read(dir) == "report.json is not UTF-8 text"
+    }
+}
+
+test "results: links, folders and missing files are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("results")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["report.json", "changes.patch"] {
+            let dir = std.path.join("${t.path()}", name)
+            std.sys.Fs.make_dir_all(dir)?
+            results_test_write(dir, "report.json", report_json(results_test_clean()))?
+            results_test_write(dir, "changes.patch", "diff\n")?
+            let path = std.path.join(dir, name)
+            let refused = "could not read $path: "
+            let real = std.path.join(dir, "real")
+            std.sys.Fs.rename(path, real)?
+            assert results_test_read(dir).starts_with(refused)
+            std.sys.Fs.symlink(real, path)?
+            assert results_test_read(dir).starts_with(refused)
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.make_dir_all(path)?
+            assert results_test_read(dir).starts_with(refused)
+        }
+    }
+}
+
+test "results: a file over the limit is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("results")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        results_test_write("${t.path()}", "f", "1234")?
+        let path = std.path.join("${t.path()}", "f")
+        assert results_read(path, 4)?.len() == 4
+        let why = try {
+            let _ = results_read(path, 3)?
+            ""
+        } catch {
+            EngineError { message } => message
+        }
+        assert why.starts_with("could not read $path: ")
+    }
+}
