@@ -162,6 +162,8 @@ test "report: a whole-command check that failed twice may hide problems" {
         assert !pr_body(report).contains(sentence)
         report.comparisons.push(ComparisonReport { command: "check", method: .WholeCommand, note: "" })
         assert pr_body(report).contains(sentence) == said
+        report.failures.not_judged.push(Failure { command: "check" })
+        assert !pr_body(report).contains(sentence)
     }
 }
 
@@ -184,7 +186,7 @@ test "report: no baseline is said once, in a code block" {
     assert !pr_body(report).contains("No baseline")
     report.no_baseline = message.clone()
     let body = pr_body(report)
-    let section = "\n\n### No baseline\n\nBlood 0.0.25 stopped before it reached the project's code, so failures after the upgrade are not judged:\n\n```text\n$message\n```\n\n"
+    let section = "\n\n### No baseline\n\nThere is no usable result from Blood 0.0.25 to compare with, so failures after the upgrade are not judged:\n\n```text\n$message\n```\n\n"
     assert body.contains(section)
     assert body.split("### No baseline").len() == 2
 }
@@ -286,7 +288,7 @@ test "report: needs work shows every section in order" {
         "**This needs work before merging.**",
         "| blood check | passed | not run |",
         "| blood test | not run | failed (exit 1) |",
-        "### No baseline\n\nBlood 0.0.25 stopped before",
+        "### No baseline\n\nThere is no usable result from Blood 0.0.25",
         "### The pin is not on 0.0.26",
         "### New failures (2)\n\n```text\noops\n  oops\nblood oops\n  oops\n```",
         "### Not judged (1)\n\nThese did not finish",

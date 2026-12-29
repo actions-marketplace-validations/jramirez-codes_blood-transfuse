@@ -80,6 +80,31 @@ test "baseline: a missing package.lock is nothing to fetch" {
     assert no_baseline("0.0.25", fetch, checked, baseline_passing()) == expected
 }
 
+test "baseline: a workspace without a package.lock is nothing to fetch from its members" {
+    for path in ["../package.lock", "../../package.lock"] {
+        let fetch = judge_exit(1, "", "pkg: manifest missing: $path\n")
+        assert nothing_to_fetch(fetch)
+        assert baseline_fetched(fetch) is .None
+    }
+    for path in ["../package.blood", "../", "..", "a/package.lock", "/package.lock", "../package.lock.x", "../x/package.lock"] {
+        assert !nothing_to_fetch(judge_exit(1, "", "pkg: manifest missing: $path\n"))
+    }
+}
+
+test "baseline: a new compiler that stops before the code doesn't show an old failure" {
+    let checked = judge_exit(1, "", "error: $BASELINE_PIN\n")
+    let why = "it failed with the old compiler, and the new one stopped before the code: $BASELINE_PIN"
+    let check = compare_whole("check", judge_exit(1, "", BASELINE_CODE_ERROR), checked, "")
+    assert judge_summary(check) == "new= old= fixed= unjudged=*"
+    assert check.failures.not_judged[0].detail == why && check.note == ""
+    let tests = compare_tests(judge_suite([judge_fail("a", "x"), judge_pass("b")]), baseline_refused_request(BASELINE_PIN))
+    assert judge_summary(tests) == "new= old= fixed= unjudged=*"
+    assert tests.failures.not_judged[0].detail == why
+
+    assert judge_summary(compare_whole("check", baseline_good(), checked, "")) == "new=* old= fixed= unjudged="
+    assert judge_summary(compare_tests(baseline_passing(), baseline_refused_request(BASELINE_PIN))) == "new=* old= fixed= unjudged="
+}
+
 test "baseline: other ends of fetch are not nothing to fetch" {
     assert !nothing_to_fetch(judge_exit(0, "", "pkg: manifest missing: package.lock\n"))
     assert !nothing_to_fetch(judge_ran(.TimedOut, "", "pkg: manifest missing: package.lock\n"))

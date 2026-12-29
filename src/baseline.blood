@@ -1,7 +1,7 @@
 namespace transfuse
 
-/// What `blood pkg fetch` says when a project has no package.lock.
-const BASELINE_NO_LOCK: str = "pkg: manifest missing: package.lock"
+/// What `blood pkg fetch` says when a file is missing, before the file's path.
+const BASELINE_MISSING: str = "pkg: manifest missing: "
 
 /// Whether `blood pkg fetch` only failed because the project has no package.lock, so there is
 /// nothing to fetch.
@@ -12,11 +12,28 @@ pub fn nothing_to_fetch(ran: Ran) -> bool {
     }
     let errors = std.text.from_utf8_lossy(ran.stderr)
     for line in errors.split("\n") {
-        if line.trim() == BASELINE_NO_LOCK {
+        if baseline_no_lock(line.trim()) {
             return true
         }
     }
     false
+}
+
+/// In a member of a workspace the lock file belongs to a folder above, such as `../package.lock`.
+priv fn baseline_no_lock(line: str) -> bool {
+    if !line.starts_with(BASELINE_MISSING) {
+        return false
+    }
+    let start = BASELINE_MISSING.len()
+    while line[start..line.len()].starts_with("../") {
+        start += 3
+    }
+    line[start..line.len()] == "package.lock"
+}
+
+/// The line that shows that a failed `check` or `test` stopped at loading packages, before the code.
+pub fn stopped_before_code(command: str, ran: Ran) -> Option<str> {
+    if command == "test" { baseline_tests(ran) } else { baseline_check(ran) }
 }
 
 /// Why the runs with the old compiler, Blood `version`, say nothing about the code, in one line.
@@ -31,10 +48,10 @@ pub fn no_baseline(version: str, fetch: Ran, check: Ran, tests: Ran) -> Option<s
         }
         return .Some(baseline_one_line(said))
     }
-    if baseline_check(check) is .Some(line) {
+    if stopped_before_code("check", check) is .Some(line) {
         return .Some(baseline_one_line("blood check with Blood $version stopped before the code: $line"))
     }
-    if baseline_tests(tests) is .Some(line) {
+    if stopped_before_code("test", tests) is .Some(line) {
         return .Some(baseline_one_line("blood test with Blood $version stopped before the code: $line"))
     }
     .None
