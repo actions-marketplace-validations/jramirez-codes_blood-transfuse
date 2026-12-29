@@ -22,18 +22,16 @@ pub fn latest_release(work: str) -> semver.Version needs { Runner } fails { Engi
 }
 
 /// The path of the `blood` program of `version`, at `<toolchains>/<version>/blood`. Downloads and
-/// checks the release if it isn't there yet.
+/// checks the release if it isn't there yet. Deletes nothing but what this call made itself.
 pub fn ensure_toolchain(toolchains: str, version: semver.Version) -> str needs { Runner, std.sys.Fs } fails { EngineError } {
     let home = std.path.join(toolchains, "$version")
     let program = std.path.join(home, "blood")
-    if is_file(program) { return program }
+    if installed(home, program)? { return program }
     let arch = machine()?
     let file = "blood-$version-$arch.tar.gz"
     make_dirs(toolchains)?
-    let staging = std.path.join(toolchains, ".new-$version")
-    remove(staging)?
-    make_dirs(staging)?
-    errdefer discard(staging)
+    let staging = make_staging(toolchains, version)?
+    defer discard(staging)
     let sums_path = std.path.join(staging, "SHA256SUMS.txt")
     let archive_path = std.path.join(staging, "archive.tar.gz")
     let base = "$RELEASES/download/v$version"
@@ -54,12 +52,45 @@ pub fn ensure_toolchain(toolchains: str, version: semver.Version) -> str needs {
     if !is_file(std.path.join(files, "blood")) {
         fail EngineError { message: "$file has no blood program" }
     }
-    remove(home)?
+    // Another run may have finished first. A rename would replace an empty folder, so look again.
+    if installed(home, program)? { return program }
     try { std.sys.Fs.rename(files, home)? } catch {
-        std.sys.IoError { path, kind } => fail EngineError { message: "could not move $files to $home: $path: $kind" }
+        std.sys.IoError { path, kind } => {
+            if !is_file(program) {
+                fail EngineError { message: "could not move $files to $home: $path: $kind" }
+            }
+        }
     }
-    remove(staging)?
     program
+}
+
+/// Whether `program` is there to use. Fails when something else is at `home`: it may be the user's.
+priv fn installed(home: str, program: str) -> bool needs { std.sys.Fs } fails { EngineError } {
+    // `home` first: another run renames a whole compiler there in one step.
+    try { let _ = std.sys.Fs.lstat(home)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { path, kind } => fail EngineError { message: "could not look at $path: $kind" }
+    }
+    if !is_file(program) {
+        fail EngineError { message: "$home is not a Blood compiler: move it away or pass another --toolchains" }
+    }
+    true
+}
+
+/// Creates a folder of this run's own, to download and unpack in: the first number that is free.
+/// The create fails on what exists, so no two runs get the same folder.
+priv fn make_staging(toolchains: str, version: semver.Version) -> str needs { std.sys.Fs } fails { EngineError } {
+    for number in 0..1000 {
+        let path = std.path.join(toolchains, ".new-$version-$number")
+        try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            return path
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            std.sys.IoError { path: at, kind } => fail EngineError { message: "could not create $at: $kind" }
+        }
+    }
+    fail EngineError { message: "could not create a folder to download in: remove the old .new-$version-* folders in $toolchains" }
 }
 
 /// The hash `SHA256SUMS.txt` gives for exactly `file`, in lower case. `.None` when there is no
@@ -152,13 +183,7 @@ priv fn make_dirs(path: str) needs { std.sys.Fs } fails { EngineError } {
     }
 }
 
-priv fn remove(path: str) needs { std.sys.Fs } fails { EngineError } {
-    try { std.sys.Fs.remove_tree(path)? } catch {
-        std.sys.IoError { path: at, kind } => fail EngineError { message: "could not remove $at: $kind" }
-    }
-}
-
-/// Removes what a failed download left. The first failure is the one to report.
+/// Removes this run's download folder. A failure here must not hide how the run ended.
 priv fn discard(path: str) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(path) ?? ()
 }

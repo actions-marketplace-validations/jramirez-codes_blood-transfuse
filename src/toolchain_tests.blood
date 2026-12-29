@@ -1,8 +1,9 @@
 namespace transfuse
 
 /// Plays curl. An empty canned value is a download that fails with exit 22, and arguments that
-/// would allow anything but HTTPS could not run at all.
-priv layer toolchain_Curl(move redirect: str, move sums: Vec<u8>, move archive: Vec<u8>): Runner needs { std.sys.Fs } {
+/// would allow anything but HTTPS could not run at all. With a `rival` folder, another run puts its
+/// compiler there while the archive downloads.
+priv layer toolchain_Curl(move redirect: str, move rival: str, move sums: Vec<u8>, move archive: Vec<u8>): Runner needs { std.sys.Fs } {
     fn run(request: Request) -> Ran {
         let argv = request.argv.view_of()
         let address = argv[argv.len - 1].clone()
@@ -30,6 +31,14 @@ priv layer toolchain_Curl(move redirect: str, move sums: Vec<u8>, move archive: 
         }
         try { std.sys.Fs.write(out, body)? } catch {
             std.sys.IoError { .. } => return Ran { outcome: .CouldNotRun("could not write") }
+        }
+        if address.ends_with(".tar.gz") && !rival.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(rival)?
+                std.sys.write_text("$rival/blood", "the other run's")?
+            } catch {
+                std.sys.IoError { .. } => return Ran { outcome: .CouldNotRun("could not write") }
+            }
         }
         Ran { outcome: .Exited(0) }
     }
@@ -98,7 +107,7 @@ priv fn toolchain_version() -> semver.Version {
 
 /// Installs from the canned release and gives the message it failed with, or "" for success.
 priv fn toolchain_install(dir: str, move sums: Vec<u8>, move archive: Vec<u8>) -> str needs { std.sys.Fs } {
-    provide { toolchain_Curl("", move sums, move archive) } {
+    provide { toolchain_Curl("", "", move sums, move archive) } {
         try {
             let _ = ensure_toolchain(dir, toolchain_version())?
             ""
@@ -128,9 +137,13 @@ test "toolchain: installs a good archive, then uses it without running anything"
         let root = tmp.path().clone()
         let dir = std.path.join(root, "toolchains")
         defer std.r#test.TempDir.close_quiet(move tmp)
-        // Left over from a run that was stopped.
+        // Left over from a run that was stopped, or in use by one that is running.
         std.sys.Fs.make_dir_all("$dir/.new-0.0.26/files")?
         std.sys.write_text("$dir/.new-0.0.26/files/blood", "stale")?
+        std.sys.Fs.make_dir_all("$dir/.new-0.0.26-other")?
+        std.sys.write_text("$dir/.new-0.0.26-other/keep", "foreign")?
+        std.sys.Fs.make_dir_all("$dir/.new-0.0.26-0")?
+        std.sys.write_text("$dir/.new-0.0.26-0/keep", "another run's")?
         let archive = toolchain_good()?
         let sums = toolchain_sums(archive)?
         assert toolchain_install(dir, move sums, move archive) == ""
@@ -142,11 +155,62 @@ test "toolchain: installs a good archive, then uses it without running anything"
         assert mode & 3584 == 0
         assert std.sys.Fs.stat("$dir/0.0.26/std-store/a/b.txt")?.mode & 73 == 0
         assert std.sys.Fs.read_text("$dir/0.0.26/std-store/a/b.txt")? == "nested"
-        assert !std.sys.Fs.exists("$dir/.new-0.0.26")?
+        assert std.sys.Fs.read_text("$dir/.new-0.0.26/files/blood")? == "stale"
+        assert std.sys.Fs.read_text("$dir/.new-0.0.26-other/keep")? == "foreign"
+        assert std.sys.Fs.read_text("$dir/.new-0.0.26-0/keep")? == "another run's"
+        // Only those three and the compiler: this run's own folder is gone.
+        assert std.sys.Fs.list(dir)?.len() == 4
 
         provide { toolchain_NoRun } {
             assert ensure_toolchain(dir, toolchain_version())? == program
         }
+    }
+}
+
+test "toolchain: what is already at the version's path is refused and kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolchain")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all("$root/folder/0.0.26")?
+        std.sys.write_text("$root/folder/0.0.26/notes", "mine")?
+        std.sys.Fs.make_dir_all("$root/file")?
+        std.sys.write_text("$root/file/0.0.26", "mine")?
+        std.sys.Fs.make_dir_all("$root/link")?
+        std.sys.Fs.symlink("$root/nowhere", "$root/link/0.0.26")?
+        provide { toolchain_NoRun } {
+            for name in ["folder", "file", "link"] {
+                let dir = std.path.join(root, name)
+                let message = try {
+                    let _ = ensure_toolchain(dir, toolchain_version())?
+                    ""
+                } catch {
+                    EngineError { message } => message
+                }
+                assert message == "$dir/0.0.26 is not a Blood compiler: move it away or pass another --toolchains"
+                assert std.sys.Fs.list(dir)?.len() == 1
+            }
+        }
+        assert std.sys.Fs.read_text("$root/folder/0.0.26/notes")? == "mine"
+        assert std.sys.Fs.read_text("$root/file/0.0.26")? == "mine"
+        assert std.sys.Fs.lstat("$root/link/0.0.26")?.kind is .Symlink
+    }
+}
+
+test "toolchain: a run that finishes first wins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolchain")?
+        let root = tmp.path().clone()
+        let dir = std.path.join(root, "toolchains")
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let archive = toolchain_good()?
+        let sums = toolchain_sums(archive)?
+        provide { toolchain_Curl("", "$dir/0.0.26", move sums, move archive) } {
+            assert ensure_toolchain(dir, toolchain_version())? == "$dir/0.0.26/blood"
+        }
+        assert std.sys.Fs.read_text("$dir/0.0.26/blood")? == "the other run's"
+        assert std.sys.Fs.list("$dir/0.0.26")?.len() == 1
+        assert std.sys.Fs.list(dir)?.len() == 1
     }
 }
 
@@ -256,7 +320,7 @@ test "toolchain: checksum_for reads SHA256SUMS.txt" {
 }
 
 priv fn toolchain_latest(move redirect: str) -> str needs { std.sys.Fs } {
-    provide { toolchain_Curl(move redirect, [], []) } {
+    provide { toolchain_Curl(move redirect, "", [], []) } {
         try {
             let _ = latest_release("/")?
             ""
