@@ -2,6 +2,121 @@ namespace transfuse
 
 /// The text of the top-level `toolchain:` field of a `workspace.blood` or `package.blood`.
 pub fn find_pin(manifest: str) -> Option<str> {
-    let _ = manifest.len()
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < manifest.len() {
+        let c = manifest.byte(i)
+        if pin_comment_at(manifest, i) {
+            i = pin_skip_trivia(manifest, i)
+        } else if c == '"' {
+            i = pin_skip_string(manifest, i)?
+        } else if pin_word_byte(c) {
+            let start = i
+            while i < manifest.len() && pin_word_byte(manifest.byte(i)) {
+                i += 1
+            }
+            let word: view str = manifest[start..i]
+            if word == "r" && pin_raw_hashes(manifest, i) is .Some(hashes) {
+                i = pin_skip_raw(manifest, i, hashes)?
+            } else if depth == 1 && word == "toolchain" {
+                let colon = pin_skip_trivia(manifest, i)
+                if pin_byte_is(manifest, colon, ':') {
+                    return pin_value(manifest, pin_skip_trivia(manifest, colon + 1))
+                }
+            }
+        } else {
+            if c == '{' || c == '[' || c == '(' {
+                depth += 1
+            } else if (c == '}' || c == ']' || c == ')') && depth > 0 {
+                depth -= 1
+            }
+            i += 1
+        }
+    }
     .None
+}
+
+priv fn pin_byte_is(text: str, at: u64, c: u8) -> bool {
+    at < text.len() && text.byte(at) == c
+}
+
+/// Bytes outside ASCII count as letters, so a word never ends inside a character.
+priv fn pin_word_byte(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c > 127
+}
+
+priv fn pin_comment_at(text: str, at: u64) -> bool {
+    pin_byte_is(text, at, '/') && pin_byte_is(text, at + 1, '/')
+}
+
+/// The first position from `at` that is neither whitespace nor in a comment.
+priv fn pin_skip_trivia(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+        } else if pin_comment_at(text, i) {
+            while i < text.len() && text.byte(i) != '\n' {
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn pin_block_quote_at(text: str, at: u64) -> bool {
+    pin_byte_is(text, at, '"') && pin_byte_is(text, at + 1, '"') && pin_byte_is(text, at + 2, '"')
+}
+
+/// The position after the plain or block string that opens at `at`, `.None` when it never ends.
+priv fn pin_skip_string(text: str, at: u64) -> Option<u64> {
+    let block = pin_block_quote_at(text, at)
+    let quotes: u64 = if block { 3 } else { 1 }
+    let i = at + quotes
+    while i < text.len() {
+        if text.byte(i) == '\\' {
+            i += 2
+        } else if text.byte(i) == '"' && (!block || pin_block_quote_at(text, i)) {
+            return .Some(i + quotes)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// How many `#` a raw string has, when the text after its `r` at `at` opens one.
+priv fn pin_raw_hashes(text: str, at: u64) -> Option<u64> {
+    let i = at
+    while pin_byte_is(text, i, '#') {
+        i += 1
+    }
+    if pin_byte_is(text, i, '"') { .Some(i - at) } else { .None }
+}
+
+priv fn pin_skip_raw(text: str, at: u64, hashes: u64) -> Option<u64> {
+    let i = at + hashes + 1
+    while i < text.len() {
+        if text.byte(i) == '"' && pin_raw_hashes_close(text, i + 1, hashes) {
+            return .Some(i + 1 + hashes)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pin_raw_hashes_close(text: str, at: u64, hashes: u64) -> bool {
+    for i in 0..hashes {
+        if !pin_byte_is(text, at + i, '#') { return false }
+    }
+    true
+}
+
+priv fn pin_value(text: str, at: u64) -> Option<str> {
+    if !pin_byte_is(text, at, '"') || pin_block_quote_at(text, at) { return .None }
+    let end = pin_skip_string(text, at)?
+    .Some(text[at + 1..end - 1].clone())
 }

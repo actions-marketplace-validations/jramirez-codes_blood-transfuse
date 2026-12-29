@@ -1,0 +1,84 @@
+namespace transfuse
+
+/// The parsed action on one line, or the usage error.
+priv fn args_outcome(args: Vec<str>) -> str {
+    let action = try { parse_args(args)? } catch {
+        UsageError { message } => return "error: $message"
+    }
+    match move action {
+        .ShowHelp => "help",
+        .ShowVersion => "version",
+        .Run(options) => args_summary(options),
+    }
+}
+
+priv fn args_summary(options: Options) -> str {
+    let from = args_shown(options.from)
+    let to = args_shown(options.to)
+    let toolchains = options.toolchains.clone() ?? "-"
+    "${options.project} from=$from to=$to out=${options.out} timeout=${options.timeout_s} toolchains=$toolchains"
+}
+
+priv fn args_shown(version: Option<semver.Version>) -> str {
+    match version {
+        .Some(v) => "$v",
+        .None => "-",
+    }
+}
+
+test "args: no arguments give the defaults" {
+    assert args_outcome([]) == ". from=- to=- out=.blood-transfuse timeout=900 toolchains=-"
+}
+
+test "args: every option as two arguments" {
+    let args: Vec<str> = ["--from", "0.0.25", "--to", "0.0.26", "--out", "-o", "--timeout", "60", "--toolchains", "tc", "proj"]
+    assert args_outcome(args) == "proj from=0.0.25 to=0.0.26 out=-o timeout=60 toolchains=tc"
+}
+
+test "args: every option with an equals sign" {
+    let args: Vec<str> = ["proj", "--from=0.0.26", "--to=0.0.26", "--out=a=b", "--timeout=86400", "--toolchains=--tc"]
+    assert args_outcome(args) == "proj from=0.0.26 to=0.0.26 out=a=b timeout=86400 toolchains=--tc"
+}
+
+test "args: everything after a lone -- is a project folder" {
+    assert args_outcome(["--", "--help"]) == "--help from=- to=- out=.blood-transfuse timeout=900 toolchains=-"
+    assert args_outcome(["--", "a", "--version"]) == "error: only one project folder can be given"
+}
+
+test "args: help and version" {
+    assert args_outcome(["-h"]) == "help"
+    assert args_outcome(["--nope", "--version", "--help"]) == "help"
+    assert args_outcome(["--out", "-h"]) == "help"
+    assert args_outcome(["--version"]) == "version"
+    assert HELP.starts_with("usage: blood-transfuse [PROJECT_DIR]")
+    assert HELP.ends_with("2 wrong usage.\n")
+}
+
+test "args: an option needs a value" {
+    assert args_outcome(["--from"]) == "error: --from needs a value"
+    assert args_outcome(["--to="]) == "error: --to needs a value"
+    assert args_outcome(["--out", ""]) == "error: --out needs a value"
+    assert args_outcome(["--toolchains", "--from", "0.0.1"]) == "error: --toolchains needs a value"
+    assert args_outcome(["--timeout", "--"]) == "error: --timeout needs a value"
+}
+
+test "args: bad versions" {
+    assert args_outcome(["--from", "abc"]) == "error: --from must be a version like 0.0.26, not \"abc\""
+    assert args_outcome(["--to=v1.0.0"]) == "error: --to must be a version like 0.0.26, not \"v1.0.0\""
+    assert args_outcome(["--from=0.0.10", "--to=0.0.9"]) == "error: --from must not be newer than --to"
+}
+
+test "args: bad timeouts" {
+    for value in ["x", "0", "86401", "+5", "1.5", "99999999999999999999"] {
+        let expected = "error: --timeout must be a number of seconds from 1 to 86400, not \"$value\""
+        assert args_outcome(["--timeout", value.clone()]) == expected
+    }
+}
+
+test "args: repeats, folders and unknown options" {
+    assert args_outcome(["--from=0.0.1", "--from", "0.0.2"]) == "error: --from is given twice"
+    assert args_outcome(["a", "b"]) == "error: only one project folder can be given"
+    assert args_outcome([""]) == "error: the project folder is empty"
+    assert args_outcome(["--x"]) == "error: unknown option \"--x\""
+    assert args_outcome(["-x"]) == "error: unknown option \"-x\""
+}

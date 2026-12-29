@@ -1,0 +1,62 @@
+namespace transfuse
+
+priv fn pin_of(manifest: str) -> str {
+    match find_pin(manifest) {
+        .Some(pin) => "[$pin]",
+        .None => "none",
+    }
+}
+
+test "pin: reads a package manifest" {
+    let manifest = r#"Package {
+    name: "demo"
+    toolchain: "0.0.26"
+    deps: [Dep { name: "tar", source: .Blood }]
+}
+"#
+    assert pin_of(manifest) == "[0.0.26]"
+}
+
+test "pin: reads a workspace manifest" {
+    assert pin_of(r#"Workspace { members: ["a", "b"], toolchain: "0.0.25" }"#) == "[0.0.25]"
+}
+
+test "pin: skips comments" {
+    let manifest = r#"Package {
+    // toolchain: "9.9.9"
+    toolchain // the pin
+        : // and its value
+        "0.0.26"
+}
+"#
+    assert pin_of(manifest) == "[0.0.26]"
+}
+
+test "pin: skips strings, nested fields and other names" {
+    assert pin_of(r#"Package { name: "toolchain: \"9.9.9\"" }"#) == "none"
+    assert pin_of(r#"Package { deps: [Dep { toolchain: "9.9.9" }], toolchain: "0.0.26" }"#) == "[0.0.26]"
+    assert pin_of(r#"Package { my_toolchain: "1.0.0", toolchain_x: "2.0.0" }"#) == "none"
+    assert pin_of(r#"Package { name: "demo" }"#) == "none"
+    assert pin_of("") == "none"
+}
+
+test "pin: skips raw and block strings" {
+    let raw = r##"Package { a: r"} \", b: r#"" toolchain: "9.9.9""#, toolchain: "0.0.26" }"##
+    assert pin_of(raw) == "[0.0.26]"
+    let quotes = "\"\"\""
+    let block = "Package { a: $quotes\n \" } toolchain: \"9.9.9\"\n $quotes, toolchain: \"0.0.26\" }"
+    assert pin_of(block) == "[0.0.26]"
+}
+
+test "pin: an unfinished string or comment gives nothing" {
+    assert pin_of(r#"Package { toolchain: "0.0.26"#) == "none"
+    assert pin_of(r#"Package { name: "demo\"#) == "none"
+    assert pin_of(r##"Package { name: r#"demo" }"##) == "none"
+    assert pin_of("Package { toolchain: // \"0.0.26\"") == "none"
+}
+
+test "pin: only a plain string is a value, and the first field wins" {
+    assert pin_of("Package { toolchain: .Latest, toolchain: \"0.0.26\" }") == "none"
+    assert pin_of("Package { toolchain: \"latest\" }") == "[latest]"
+    assert pin_of("Package { toolchain: \"0.0.1\", toolchain: \"0.0.2\" }") == "[0.0.1]"
+}

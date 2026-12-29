@@ -1,0 +1,46 @@
+namespace transfuse
+
+priv fn version_of(text: str) -> semver.Version {
+    let .Some(version) = parse_version(text) else {
+        assert false
+        return semver.Version.new(0, 0, 0)
+    }
+    version
+}
+
+priv fn version_in_url(url: str) -> str {
+    match version_from_release_url(url) {
+        .Some(version) => "$version",
+        .None => "none",
+    }
+}
+
+test "version: orders by number, not by text" {
+    assert version_of("0.0.9") < version_of("0.0.10")
+    assert version_of("0.9.0") < version_of("0.10.0")
+    assert version_of("1.2.3") == version_of("1.2.3")
+    let shown = version_of("0.0.26")
+    assert "$shown" == "0.0.26"
+}
+
+test "version: refuses anything but a plain X.Y.Z" {
+    assert parse_version("v0.0.9") is .None
+    assert parse_version("0.0") is .None
+    assert parse_version("0.0.9-rc.1") is .None
+    assert parse_version("0.0.9+x") is .None
+    assert parse_version("") is .None
+    assert parse_version(" 0.0.9") is .None
+    assert parse_version("00.0.9") is .None
+}
+
+test "version: reads the release address" {
+    assert version_in_url("https://github.com/anomalyco/blood/releases/tag/v0.0.26") == "0.0.26"
+    assert version_in_url("https://github.com/anomalyco/blood/releases/tag/v0.0.26\n") == "0.0.26"
+}
+
+test "version: refuses other release addresses" {
+    assert version_in_url("https://example.com/anomalyco/blood/releases/tag/v0.0.26") == "none"
+    assert version_in_url("https://github.com/someone/blood/releases/tag/v0.0.26") == "none"
+    assert version_in_url("http://github.com/anomalyco/blood/releases/tag/v0.0.26") == "none"
+    assert version_in_url("https://github.com/anomalyco/blood/releases/tag/v0.0.26-rc.1") == "none"
+}
