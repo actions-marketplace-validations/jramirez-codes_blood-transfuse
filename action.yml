@@ -14,8 +14,11 @@ inputs:
     description: Version to upgrade to (default is the latest stable release)
     default: ""
   timeout:
-    description: Time limit in seconds for each blood command
+    description: Time limit in seconds for each blood or verify command
     default: "900"
+  verify:
+    description: The project's own commands, one per line, to run after blood check and blood test, before and after the upgrade
+    default: ""
   binary:
     description: For blood-transfuse's own repository, a built binary to use instead of a release
     default: ""
@@ -67,8 +70,9 @@ runs:
         FROM: ${{ inputs.from }}
         TO: ${{ inputs.to }}
         TIMEOUT: ${{ inputs.timeout }}
+        VERIFY: ${{ inputs.verify }}
       run: |
         set -euo pipefail
         OUT="$RUNNER_TEMP/blood-transfuse-results"
-        "$PROGRAM" --timeout "$TIMEOUT" --out "$OUT" ${FROM:+"--from=$FROM"} ${TO:+"--to=$TO"} -- "$PROJECT"
+        "$PROGRAM" --timeout "$TIMEOUT" --out "$OUT" ${FROM:+"--from=$FROM"} ${TO:+"--to=$TO"} ${VERIFY:+"--verify=$VERIFY"} -- "$PROJECT"
         echo "results=$OUT" >> "$GITHUB_OUTPUT"

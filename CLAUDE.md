@@ -40,12 +40,17 @@ Action only downloads its prebuilt binary and runs it.
    If the fetch only failed on the ref pins in package.lock, the old compiler's `blood pkg update` and a second fetch
    run first, in the baseline's copy only and within the time of the first fetch. They are not in `commands`;
    `lock_renewed` in the report says it.
+   Then the project's own commands (`--verify`, the input `verify`), if any: one per line, in order, from the project's
+   folder. They are split into words without a shell, and what a shell would treat specially is wrong usage. A first word
+   `blood` is the compiler being tested, and its folder is first on `PATH` for scripts. Otherwise they get the environment,
+   HOME and `--timeout` of the `blood` commands. After one that does not pass, the rest are not run (`could_not_run`).
 4. With the new compiler, in this order: `blood pkg update`, `blood pkg fetch`,
    `blood rewrite --to NEW --from OLD --apply --allow-dirty`, `blood lint --fix`.
    Between the rewrite and `lint --fix`: check, add missing dependency entries, `blood pkg update`, again
    until nothing is missing, nothing could be added, 5 rounds, or the time of one command (`--timeout`)
    is used up by the whole step. Its runs are not in `commands`.
-5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed. What failed
+5. `blood check`, `blood test` and the project's own commands again. The patch is read before this, so nothing that they
+   write is in it. The report calls each one `verify: ` and its line, and compares it as a whole command. Sort failures into new, already failing and fixed. What failed
    before and now stops at loading packages is "not judged".
    A timeout or a tool that could not run is "not judged", never a pass.
 6. Write a patch, a JSON report and a PR body. The status is `up_to_date`, `clean`, `clean_with_advice` or

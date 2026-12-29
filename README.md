@@ -24,10 +24,11 @@ the official migrations, tests the project before and after, and shows which fai
 1. **Spot.** Compares your `toolchain:` pin with the latest Blood release. If they match, it stops.
 2. **Baseline.** Runs `blood pkg fetch`, `blood check` and `blood test` on the version you use now.
    If that version refuses the refs in `package.lock`, it renews the file for this step only, and the results say so.
+   Then it runs [your own commands](#your-own-commands), if you gave any.
 3. **Upgrade.** Runs `blood pkg update`, `blood pkg fetch`, `blood rewrite --to` and `blood lint --fix` with the new version.
    Between the rewrite and the lint fixes, it adds the dependency entries that the new compiler finds missing to
    `package.blood`.
-4. **Compare.** Checks and tests again, then sorts failures into new, already there, fixed and not judged. If the old
+4. **Compare.** Checks and tests again, runs your own commands again, then sorts failures into new, already there, fixed and not judged. If the old
    version could not load the packages, nothing can be compared: failures are not judged, and the results say why.
 5. **PR.** Opens one pull request with the changes, what is left to do by hand, and the compiler's advice.
 
@@ -120,6 +121,35 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
           results: ${{ runner.temp }}/results
 ```
 
+#### Your own commands
+
+`blood check` and `blood test` don't see everything: an optimized build or a probe against the built program can still fail.
+Give the first action your own commands with `verify`, one per line:
+
+```yaml
+      - uses: jramirez-codes/blood-transfuse@v0.2.0
+        id: engine
+        with:
+          verify: |
+            blood build myapp.main --opt 3 --lto thin -o target/myapp
+            python3 tools/security_probe.py ./target/myapp
+```
+
+They run in order from the project's folder, after `blood check` and `blood test`, once before and once after the upgrade. Their
+failures are sorted like the others. `blood` is the compiler being tested, also in a script that they start.
+
+- **When one doesn't pass, the later ones are not run**, because they may need what it makes. After the upgrade they count as not
+  judged. So does a command that times out or can't be started. A new failure or one that is not judged makes the pull request
+  a draft, and so does one that also failed before, as with `blood check`.
+- **No shell runs them.** Spaces separate words, and `'single'` or `"double"` quotes keep them in a word. An open quote, and
+  characters that a shell would treat specially, such as `|`, `>`, `&`, `$`, `*` or `#`, are refused outside single quotes (most
+  of them are fine in double quotes, but not `$`, `` ` ``, `\` and `!`). For more, put a script in your repository and name it here, such as `./tools/verify.sh`.
+- **Files they write never end up in the pull request.**
+- **Put no secrets in them.** The commands, and the output of one that fails, are shown in the pull request and the results.
+- They get the same small environment without tokens as the `blood` commands, and run only in the read-only `upgrade` job, never
+  in `publish`.
+- Each one adds up to 2 times `timeout` to the job: raise the job's `timeout-minutes` [to match](#inputs).
+
 #### Without a toolchain pin
 
 Tell the first action which version you use now, with `from: "0.0.26"` under its `with:`. Raise it yourself after each
@@ -131,14 +161,16 @@ upgrade. A pin saves you that.
 |---|---|---|
 | `project` | both, with the same value | the root of the repository |
 | `from`, `to` | engine | the pin, and the latest stable release |
-| `timeout` | engine | 900 seconds for each `blood` command |
+| `timeout` | engine | 900 seconds for each `blood` or `verify` command |
+| `verify` | engine | none: [your own commands](#your-own-commands), one per line |
 | `results` | publish | none, it is required |
 | `token` | publish | the workflow's own token |
 
 An upgrade runs 9 `blood` commands, each with this limit. Adding missing dependency entries takes more runs, which together
 get the time of one command. That is at most 10 times `timeout`, or 150 minutes by default, and the `upgrade` job's
 `timeout-minutes: 160` leaves 10 for the rest. Renewing a stale `package.lock` for the baseline shares the time of the first
-`blood pkg fetch`, so it adds nothing. With a higher `timeout`, also raise `timeout-minutes`: a job that GitHub stops
+`blood pkg fetch`, so it adds nothing. Each `verify` command runs twice, so it adds up to 2 times `timeout`, or 30 minutes by
+default: with two of them, set `timeout-minutes: 220`. With a higher `timeout`, also raise `timeout-minutes`: a job that GitHub stops
 leaves no report.
 
 ### Limits
@@ -186,7 +218,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt && install -D "$file" ~/.local/bin/
 Then, in a Git checkout without uncommitted changes, with `~/.local/bin` on your `PATH`:
 
 ```sh
-blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps]
+blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps] [--verify COMMANDS]
 ```
 
 It upgrades a temporary copy of the committed project and never changes your checkout. It writes three files to `--out`
@@ -198,7 +230,7 @@ It upgrades a temporary copy of the committed project and never changes your che
   which failures are new, already there, fixed or not judged, what is left to do by hand (`manual_work`) and the compiler's
   advice (`advice`). Advice is grouped by symbol and message, with a count and the first 5 places. It lists at most 500 items,
   and `advice_left_out` says how many more there were. `lock_renewed` says that the baseline used a renewed `package.lock`, so
-  it can differ from what is committed.
+  it can differ from what is committed. Your own commands are listed as `verify: ` and their line.
 - `pr_body.md`: the same for people, as a pull request text.
 
 | Option | Default |
@@ -206,9 +238,10 @@ It upgrades a temporary copy of the committed project and never changes your che
 | `PROJECT_DIR` | the current folder; it can be a subfolder of the repository |
 | `--from` | the `toolchain:` pin in `workspace.blood` or `package.blood` |
 | `--to` | the latest stable release |
-| `--timeout` | 900 seconds for each `blood` command |
+| `--timeout` | 900 seconds for each `blood` or `--verify` command |
 | `--toolchains` | a temporary folder; name one to keep the downloaded compilers |
 | `--no-add-deps` | off: missing dependency entries are added |
+| `--verify` | none: [your own commands](#your-own-commands), one per line in one value |
 
 Each run first removes the results of the last one. It stops if `--out` has files with these names that it may not have
 written itself, or that Git tracks.
@@ -219,7 +252,7 @@ is one of these:
 | Status | Meaning | Pull request |
 |---|---|---|
 | `up_to_date` | there is no newer version | none |
-| `clean` | every step worked, check and tests pass, nothing is left to do | ready |
+| `clean` | every step worked, check, tests and your own commands pass, nothing is left to do | ready |
 | `clean_with_advice` | the same, and there is advice to read | ready |
 | `needs_work` | something failed, was not judged or is left to do by hand | draft |
 

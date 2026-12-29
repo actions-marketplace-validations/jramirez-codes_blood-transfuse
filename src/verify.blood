@@ -1,0 +1,127 @@
+namespace transfuse
+
+/// Starts the name of each of the project's own commands in a report, before its line. The commands of
+/// Blood itself never have it, so a project's command can't pass for `check` or `test`.
+pub const VERIFY_PREFIX: str = "verify: "
+
+/// Why a command was not run: it may need what an earlier one should have made.
+pub const VERIFY_SKIPPED: str = "an earlier verify command did not pass"
+
+/// One of the project's own commands, run after `blood check` and `blood test`.
+@derive(Eq, Show)
+pub struct VerifyCommand {
+    /// As it was given, without spaces around it.
+    pub line: str
+    /// The program and its arguments, at least one.
+    pub words: Vec<str>
+}
+
+/// Whether `command`, a name from a report, is one of the project's own commands.
+pub fn is_verify(command: str) -> bool {
+    command.starts_with(VERIFY_PREFIX)
+}
+
+/// Reads the `verify` setting, one command per line.
+///
+/// What is accepted means the same as it would in a shell, and everything else is refused, because no
+/// shell runs it.
+pub fn parse_verify(text: str) -> Vec<VerifyCommand> fails { UsageError } {
+    let commands: Vec<VerifyCommand> = []
+    let number: u64 = 0
+    for raw in text.split("\n") {
+        number += 1
+        let ended = if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }
+        for i in 0..ended {
+            let b = raw.byte(i)
+            if b != '\t' && (b < 32 || b == 127) { fail verify_refusal(number, "it has a control character") }
+        }
+        let line = verify_trim(raw[0..ended])
+        if line.is_empty() { continue }
+        let words = verify_words(line, number)?
+        if words[0].is_empty() { fail verify_refusal(number, "the program's name is empty") }
+        if words[0].contains("=") {
+            fail verify_refusal(number, "variables can't be set here. Put the command in a script")
+        }
+        commands.push(VerifyCommand { line: move line, words: move words })
+    }
+    commands
+}
+
+/// `text` without the spaces and tabs at both ends.
+priv fn verify_trim(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && verify_is_blank(text.byte(from)) {
+        from += 1
+    }
+    while to > from && verify_is_blank(text.byte(to - 1)) {
+        to -= 1
+    }
+    text[from..to].clone()
+}
+
+/// The words of one trimmed line that is not empty, without their quotes. Text is only cut next to
+/// ASCII bytes, so other characters stay whole.
+priv fn verify_words(line: str, number: u64) -> Vec<str> fails { UsageError } {
+    let words: Vec<str> = []
+    let word = ""
+    // A word can be empty (`''`), so its text does not say whether one has begun.
+    let in_word = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if verify_is_blank(b) {
+            if in_word {
+                words.push(word.clone())
+                word = ""
+                in_word = false
+            }
+            i += 1
+        } else if b == '\'' || b == '"' {
+            let end = i + 1
+            while end < line.len() && line.byte(end) != b {
+                if b == '"' && verify_is_one_of(line.byte(end), r#"$`\!"#) {
+                    fail verify_shell_refusal(number, line[end..end + 1])
+                }
+                end += 1
+            }
+            if end == line.len() { fail verify_refusal(number, "a quote is not closed") }
+            word.push(line[i + 1..end])
+            in_word = true
+            i = end + 1
+        } else {
+            let end = i
+            while end < line.len() && !verify_is_blank(line.byte(end)) && !verify_is_one_of(line.byte(end), "'\"") {
+                if verify_is_one_of(line.byte(end), r#"|&;<>()$`\*?[]{}!#~"#) {
+                    fail verify_shell_refusal(number, line[end..end + 1])
+                }
+                end += 1
+            }
+            word.push(line[i..end])
+            in_word = true
+            i = end
+        }
+    }
+    if in_word { words.push(move word) }
+    words
+}
+
+priv fn verify_is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn verify_is_one_of(b: u8, set: str) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn verify_shell_refusal(number: u64, c: str) -> UsageError {
+    let why = "`$c` has a meaning in a shell, and no shell runs this. Put it in single quotes, or the command in a script"
+    verify_refusal(number, why)
+}
+
+priv fn verify_refusal(number: u64, why: str) -> UsageError {
+    UsageError { message: "--verify line $number: $why" }
+}

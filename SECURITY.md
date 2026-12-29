@@ -14,7 +14,7 @@ For problems in the Blood compiler itself, go to [its own repository](https://gi
 An upgrade runs a project's code and tests, and those can come from anywhere. The design assumes that they are hostile.
 
 - **Project code runs only in the `upgrade` job.** With the example workflow, that job's token can only read the repository.
-  Each `blood` command gets a small fixed environment without tokens, and its own home folder. This is not a sandbox: the
+  Each `blood` command, and each command of the `verify` setting, gets a small fixed environment without tokens, and its own home folder. This is not a sandbox: the
   code can use the network and whatever else the runner's user can reach.
 - **The `publish` job never runs project code and doesn't trust the results.** It gets the patch and the report, checks both,
   and refuses the whole patch if a file in it is outside the project, in `.git` or `.github`, a link or a submodule. It also

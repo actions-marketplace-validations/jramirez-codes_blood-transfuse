@@ -14,7 +14,8 @@ jobs:
   upgrade:
     runs-on: ubuntu-24.04
     # 9 blood commands at up to 15 minutes each, 15 for adding dependency entries, and 10 for the rest.
-    # With another `timeout` for the action: 10 times that, and 10 minutes
+    # With another `timeout` for the action: 10 times that, and 10 minutes.
+    # Each `verify` command adds up to 2 times `timeout`: 30 minutes, so 220 with the two below
     timeout-minutes: 160
     permissions:
       contents: read
@@ -24,6 +25,12 @@ jobs:
           persist-credentials: false
       - uses: jramirez-codes/blood-transfuse@v0.2.0
         id: engine
+        # Your own commands, run after blood check and blood test, before and after the upgrade. No shell runs them.
+        # They only run in this job, which can't write to the repository
+        # with:
+        #   verify: |
+        #     blood build myapp.main --opt 3 --lto thin -o target/myapp
+        #     python3 tools/security_probe.py ./target/myapp
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blood-transfuse

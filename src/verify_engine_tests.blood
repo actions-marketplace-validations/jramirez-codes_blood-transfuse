@@ -1,0 +1,288 @@
+namespace transfuse
+
+/// A verify command made of `words`, which the report calls by the words joined with spaces.
+priv fn verify_given(words: Vec<str>) -> VerifyCommand {
+    VerifyCommand { line: std.text.join(words, " "), words: words.clone() }
+}
+
+/// Commits a shell script with this body in the project.
+priv fn verify_script(b: Bench, name: str, body: str) needs { Runner, std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    put(std.path.join(b.options.project, name), "#!/bin/sh\n$body\n", 493)?
+    let _ = bench_git(b.repo, ["add", "--all"])
+    let _ = bench_git(b.repo, ["commit", "--quiet", "-m", "script"])
+}
+
+/// The commands of a report, one `Phase name` line each.
+priv fn verify_order(commands: Vec<CommandReport>) -> str {
+    let all: Vec<str> = []
+    for c in commands { all.push("${c.phase} ${c.command}") }
+    std.text.join(all, "\n")
+}
+
+/// Scripts `blood build one` to fail with this compiler. Other builds pass.
+priv fn verify_break_one(b: Bench, version: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    on(b, version, "build", r#"[ "$2" = one ] && exit 3; true"#)?
+}
+
+priv fn verify_three() -> Vec<VerifyCommand> {
+    [verify_given(["blood", "build", "one"]), verify_given(["blood", "build", "two"]), verify_given(["blood", "build", "three"])]
+}
+
+test "verify engine: commands that pass before and after" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.verify = [verify_given(["blood", "build", "x"]), verify_given(["true"])]
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean
+        assert calls(b, "0.0.9") == "pkg fetch\ncheck\n--json test\nbuild x\n"
+        assert calls(b, "0.0.10").ends_with("check\n--json test\nbuild x\n")
+        assert report.commands.len() == 13
+        assert verify_order(report.commands) == std.text.join([
+            "Phase.Before pkg fetch", "Phase.Before check", "Phase.Before test", "Phase.Before verify: blood build x", "Phase.Before verify: true",
+            "Phase.Upgrade pkg update", "Phase.Upgrade pkg fetch", "Phase.Upgrade rewrite", "Phase.Upgrade lint --fix",
+            "Phase.After check", "Phase.After test", "Phase.After verify: blood build x", "Phase.After verify: true",
+        ], "\n")
+        assert names(report.failures.new) == ""
+        assert names(report.failures.already_failing) == ""
+        assert names(report.failures.fixed) == ""
+        assert names(report.failures.not_judged) == ""
+    }
+}
+
+test "verify engine: new, old and fixed failures" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.verify = [verify_given(["blood", "build", "x"])]
+
+        on(b, "0.0.10", "build", "echo broke; exit 3")?
+        let fresh = run_upgrade(b.options)?
+        assert fresh.status == .NeedsWork
+        assert names(fresh.failures.new) == "verify: blood build x:whole"
+        assert fresh.failures.new[0].detail == "broke"
+
+        on(b, "0.0.9", "build", "exit 3")?
+        let old = run_upgrade(b.options)?
+        assert old.status == .NeedsWork
+        assert names(old.failures.new) == ""
+        assert names(old.failures.already_failing) == "verify: blood build x:whole"
+
+        on(b, "0.0.10", "build", "exit 0")?
+        let fixed = run_upgrade(b.options)?
+        assert fixed.status == .Clean
+        assert names(fixed.failures.fixed) == "verify: blood build x:whole"
+    }
+}
+
+test "verify engine: a timeout is not judged" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.timeout_s = 1
+        b.options.verify = [verify_given(["blood", "build", "x"])]
+        on(b, "0.0.10", "build", "sleep 30")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert report.commands[10].outcome == "timed_out" && report.commands[10].exit_code == .None
+        assert names(report.failures.not_judged) == "verify: blood build x:whole"
+        assert names(report.failures.new) == ""
+    }
+}
+
+test "verify engine: a program that can't be started is not judged" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.verify = [verify_given(["./no-such-program"])]
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert report.commands[3].outcome == "could_not_run"
+        assert report.commands[10].outcome == "could_not_run"
+        assert names(report.failures.not_judged) == "verify: ./no-such-program:whole"
+        assert names(report.failures.new) == ""
+    }
+}
+
+test "verify engine: after a failure the rest are skipped" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.verify = verify_three()
+        verify_break_one(b, "0.0.10")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert calls(b, "0.0.9").ends_with("--json test\nbuild one\nbuild two\nbuild three\n")
+        assert calls(b, "0.0.10").ends_with("--json test\nbuild one\n")
+        assert report.commands.len() == 15
+        for i in 13..15 {
+            assert report.commands[i].outcome == "could_not_run" && report.commands[i].exit_code == .None
+            assert !report.commands[i].ok && report.commands[i].output == VERIFY_SKIPPED
+        }
+        assert names(report.failures.new) == "verify: blood build one:whole"
+        assert names(report.failures.not_judged) == "verify: blood build two:whole,verify: blood build three:whole"
+    }
+}
+
+test "verify engine: a skipped command in the baseline" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.verify = verify_three()
+        verify_break_one(b, "0.0.9")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean
+        assert calls(b, "0.0.9").ends_with("--json test\nbuild one\n")
+        assert report.commands[4].output == VERIFY_SKIPPED && report.commands[5].output == VERIFY_SKIPPED
+        assert names(report.failures.fixed) == "verify: blood build one:whole"
+        assert names(report.failures.new) == ""
+        assert names(report.failures.not_judged) == ""
+    }
+}
+
+test "verify engine: no baseline" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.verify = [verify_given(["blood", "build", "x"])]
+        on(b, "0.0.9", "pkg", "echo 'pkg: no network' >&2; exit 1")?
+        on(b, "0.0.10", "build", "exit 3")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert report.no_baseline != ""
+        assert names(report.failures.new) == ""
+        assert names(report.failures.not_judged) == "verify: blood build x:whole"
+    }
+}
+
+test "verify engine: blood is the compiler of the phase" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        verify_script(b, "probe.sh", "blood build script")?
+        b.options.verify = [verify_given(["./probe.sh"]), verify_given(["blood", "build", "word"])]
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean
+        assert calls(b, "0.0.9").ends_with("--json test\nbuild script\nbuild word\n")
+        assert calls(b, "0.0.10").ends_with("--json test\nbuild script\nbuild word\n")
+    }
+}
+
+test "verify engine: files the commands write are not in the patch" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        verify_script(b, "write.sh", "echo changed > app.blood; echo new > made_by_command")?
+        b.options.verify = [verify_given(["./write.sh"])]
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean && report.manual_work.is_empty()
+        let patch = result(b, "changes.patch")?
+        assert patch.contains("+++ b/package.blood")
+        assert !patch.contains("app.blood") && !patch.contains("made_by_command")
+    }
+}
+
+test "verify engine: commands run in the project's folder" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "tools/my app", PACKAGE)?
+        verify_script(b, "where.sh", r#"pwd > "$1""#)?
+        b.options.verify = [verify_given(["./where.sh", "${b.dir}/where"])]
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean
+        assert std.sys.Fs.read_text("${b.dir}/where")?.ends_with("/copy/tools/my app\n")
+    }
+}
+
+test "verify engine: commands get no tokens" {
+    provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GITHUB_TOKEN", "secret-1")?.set("MY_KEY", "secret-2")?), EngineTest } {
+        assert std.sys.Env.var("GITHUB_TOKEN") == .Some("secret-1")
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        verify_script(b, "env.sh", r#"env > "$1""#)?
+        b.options.verify = [verify_given(["./env.sh", "${b.dir}/seen_env"])]
+        assert run_upgrade(b.options)?.status == .Clean
+        let env = std.sys.Fs.read_text("${b.dir}/seen_env")?
+        assert !env.contains("secret") && !env.contains("GITHUB")
+        assert env.contains("BLOOD_TOOLCHAIN=local\n") && env.contains("BLOOD_TOOLCHAIN_AUTO=0\n")
+        assert !env.contains("HOME=${std.sys.Env.var("HOME") ?? "/"}\n")
+        let paths: Vec<str> = []
+        for line in env.lines() {
+            if line.starts_with("PATH=") { paths.push(line.clone()) }
+        }
+        assert paths.len() == 1
+        assert paths[0].starts_with("PATH=${b.dir}/toolchains/0.0.10:")
+    }
+}
+
+test "verify engine: no shell reads the words" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        verify_script(b, "word.sh", r#"printf '%s' "$2" > "$1""#)?
+        b.options.verify = [verify_given(["./word.sh", "${b.dir}/word", r"$HOME;x"])]
+        assert run_upgrade(b.options)?.status == .Clean
+        assert std.sys.Fs.read_text("${b.dir}/word")? == r"$HOME;x"
+    }
+}
+
+test "verify engine: a toolchains folder with a colon is refused" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.toolchains = .Some(std.path.join(b.dir, "tool:chains"))
+        b.options.verify = [verify_given(["true"])]
+        let said = refusal(b)
+        assert said.starts_with("usage: ") && said.contains("--verify can't put the compiler on PATH")
+    }
+}
+
+test "verify engine: nothing changes without verify commands" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean
+        assert report.commands.len() == 9
+        assert !result(b, "report.json")?.contains("verify")
+    }
+}
+
+test "verify engine: publish accepts what an upgrade with verify commands writes" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        verify_script(b, "probe.sh", r#"[ "$1" = 'a b' ] || exit 9; echo '``` @someone </details>'; blood build x"#)?
+        b.options.verify = parse_verify("./probe.sh 'a b'\n\nblood build \"last one\"\n")?
+        assert run_upgrade(b.options)?.status == .Clean
+        let good = parse_report(result(b, "report.json")?)?
+        assert good.status == .Clean && good.commands.len() == 13
+        assert good.commands[3].command == "verify: ./probe.sh 'a b'"
+        assert pr_body(good) == result(b, "pr_body.md")?
+
+        // The first fails, so the second is not run.
+        on(b, "0.0.10", "build", "exit 3")?
+        assert run_upgrade(b.options)?.status == .NeedsWork
+        let bad = parse_report(result(b, "report.json")?)?
+        assert names(bad.failures.new) == "verify: ./probe.sh 'a b':whole"
+        assert names(bad.failures.not_judged) == "verify: blood build \"last one\":whole"
+        let body = result(b, "pr_body.md")?
+        assert body.contains("before: passed, after: failed (exit 3)") && body.contains("before: passed, after: not run")
+        assert !report_check_outside(body).contains("someone")
+    }
+}
