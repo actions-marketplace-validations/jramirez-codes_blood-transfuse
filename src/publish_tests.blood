@@ -1,0 +1,351 @@
+namespace transfuse
+
+/// Plays GitHub for the repository `o/r`. The bare repository `<dir>/github` holds its branches, and
+/// `pulls.json` its pull requests. Input goes to `created.json` and `updated.json`, and every call to
+/// `calls`. Everything that isn't `gh` or a push runs for real.
+layer Runner.FakeGithub(move dir: str): Runner needs { Runner, std.sys.Fs } {
+    fn run(request: Request) -> Ran {
+        let words = std.text.join(request.argv, " ")
+        if request.argv.get_cloned(0) == .Some("gh") {
+            note_call(dir, words)
+            return play_gh(dir, request)
+        }
+        if !request.argv.contains("push") { return Runner.run(request) }
+        note_call(dir, words)
+        // The token only gets to Git through its environment.
+        if words.contains("secret") || !std.text.join(request.env.clone() ?? [], " ").contains("AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0") {
+            return Ran { outcome: .CouldNotRun("no login, or a token in the arguments") }
+        }
+        let argv: Vec<str> = []
+        for word in request.argv {
+            argv.push(if word == "https://github.com/o/r.git" { "$dir/github" } else { word.clone() })
+        }
+        Runner.run(Request { argv: move argv, cwd: request.cwd.clone(), env: request.env.clone(), timeout_s: request.timeout_s })
+    }
+}
+
+priv fn note_call(dir: str, words: str) needs { std.sys.Fs } {
+    let path = "$dir/calls"
+    let all = std.sys.Fs.read_text(path) ?? ""
+    std.sys.write_text(path, "$all$words\n") ?? ()
+}
+
+priv fn played(text: str) -> Ran {
+    Ran { outcome: .Exited(0), stdout: std.bytes.of_str(text) }
+}
+
+priv fn play_gh(dir: str, request: Request) -> Ran needs { Runner, std.sys.Fs } {
+    let words = std.text.join(request.argv, " ")
+    if words.starts_with("gh pr ready ") { return played("") }
+    if words.contains("--method P") {
+        let name = if words.contains("--method POST ") { "created" } else { "updated" }
+        let at = request.argv.find_index({ word => word == "--input" }) ?? 0
+        let input = std.sys.Fs.read_text(request.argv.get_cloned(at + 1) ?? "") ?? "no input"
+        std.sys.write_text("$dir/$name.json", input) ?? ()
+        return played("7\n")
+    }
+    let address = request.argv.get_cloned(2) ?? ""
+    if address == "repos/o/r" { return played("main\n") }
+    if address.starts_with("repos/o/r/pulls?head=o:blood-transfuse/upgrade&") {
+        return played(std.sys.Fs.read_text("$dir/pulls.json") ?? "[]")
+    }
+    let git: Vec<str> = ["git", "--git-dir", "$dir/github"]
+    if address.contains("/git/matching-refs/heads/") {
+        git.append_cloned(["for-each-ref", "--format={\"ref\":\"%(refname)\",\"sha\":\"%(objectname)\"}", "refs/heads/$BOT_BRANCH"])
+    } else if address.contains("/compare/") {
+        let range = address.replace("repos/o/r/compare/", "").replace("...", "..")
+        git.append_cloned([
+            "log", "--format={\"sha\":\"%H\",\"tree\":\"%T\",\"parents\":[\"%P\"],\"author\":\"%ae\",\"committer\":\"%ce\"}", range,
+        ])
+    } else {
+        return Ran { outcome: .CouldNotRun("an unexpected call: $words") }
+    }
+    let ran = Runner.run(Request { argv: move git, cwd: "/", timeout_s: 60 })
+    if ran.outcome != .Exited(0) { return ran }
+    let lines = std.text.from_utf8_lossy(ran.stdout)
+    played("[${lines.trim().replace("\n", ",")}]")
+}
+
+bundle PublishTest = { std.sys.Host, Runner.Live, Runner.NoNetwork }
+
+const JOB_VARIABLES: [(str, str); 3] = [("GITHUB_REPOSITORY", "o/r"), ("GH_TOKEN", "secret"), ("GITHUB_REF", "refs/heads/main")]
+
+/// Runs the engine and copies the repository to the fake GitHub.
+priv fn upgraded(b: Bench) needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, UsageError, EngineError } {
+    let _ = run_upgrade(b.options)?
+    if !std.sys.Fs.exists("${b.dir}/github")? {
+        let _ = bench_git(b.dir, ["clone", "--quiet", "--bare", b.repo.clone(), "${b.dir}/github"])
+    }
+}
+
+/// Publishes the results from a fresh checkout, like the second job. `folder` is the project's.
+priv fn publish_from(b: Bench, folder: str) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let fresh = "${b.dir}/fresh"
+    if std.sys.Fs.exists(fresh)? { std.sys.Fs.remove_tree(fresh)? }
+    let _ = bench_git(b.dir, ["clone", "--quiet", "--branch", "main", "${b.dir}/github", fresh.clone()])
+    let patch = std.sys.EnvPatch.new()
+    for (name, value) in JOB_VARIABLES { patch = (move patch).set(name, value)? }
+    provide { std.sys.Env.Overlay(move patch), Runner.FakeGithub(b.dir.clone()) } {
+        try {
+            run_publish(PublishOptions { project: std.path.join(fresh, folder), results: b.options.out.clone() })?
+        } catch {
+            UsageError { message } => "usage: $message"
+            EngineError { message } => "engine: $message"
+        }
+    }
+}
+
+priv fn publish(b: Bench) -> str needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    publish_from(b, "")?
+}
+
+priv fn github_git(b: Bench, words: Vec<str>) -> str needs { Runner } {
+    bench_git("${b.dir}/github", words)
+}
+
+priv fn bot_commit(b: Bench) -> str needs { Runner } {
+    github_git(b, ["for-each-ref", "--format=%(objectname)", "refs/heads/$BOT_BRANCH"]).trim().clone()
+}
+
+priv fn github_file(b: Bench, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${b.dir}/$name") ?? ""
+}
+
+/// Says what GitHub knows about one pull request, #7.
+priv fn put_pull(b: Bench, state: str, draft: bool, title: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${b.dir}/pulls.json", "[{\"number\":7,\"state\":\"$state\",\"merged\":false,\"draft\":$draft,\"title\":\"$title\",\"repo\":\"o/r\"}]")?
+}
+
+const TITLE: str = "Upgrade Blood from 0.0.9 to 0.0.10"
+
+test "publish: a clean upgrade opens one pull request, and the next run updates it" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        upgraded(b)?
+        let main = github_git(b, ["rev-parse", "main"])
+        assert publish(b)? == "Opened pull request #7. It is ready for review."
+        let created = github_file(b, "created.json")
+        assert created.contains("\"title\":\"$TITLE\"") && created.contains("\"head\":\"$BOT_BRANCH\"")
+        assert created.contains("\"base\":\"main\"") && created.contains("\"draft\":false")
+        // One commit by the bot on the default branch, which itself stays as it was.
+        assert github_git(b, ["log", "--format=%s|%ae|%ce", "main..$BOT_BRANCH"]) == "$TITLE|$BOT_EMAIL|$BOT_EMAIL\n"
+        assert github_git(b, ["diff", "--name-only", "main", BOT_BRANCH]) == "package.blood\n"
+        assert github_git(b, ["show", "$BOT_BRANCH:package.blood"]) == PACKAGE.replace("0.0.9", "0.0.10")
+        assert github_git(b, ["rev-parse", "main"]) == main
+        assert github_git(b, ["for-each-ref", "--format=%(refname)"]) == "refs/heads/$BOT_BRANCH\nrefs/heads/main\n"
+
+        // The same result again: the text is brought up to date, but there is no new push.
+        put_pull(b, "open", false, TITLE)?
+        let first = bot_commit(b)
+        std.sys.Fs.remove("${b.dir}/calls")?
+        std.sys.Fs.remove("${b.dir}/created.json")?
+        assert publish(b)? == "Updated pull request #7. It is ready for review."
+        assert bot_commit(b) == first
+        assert !github_file(b, "calls").contains("push") && github_file(b, "created.json") == ""
+        assert github_file(b, "updated.json").contains(TITLE)
+
+        // The default branch moved on, so the branch starts from there.
+        std.sys.write_text("${b.repo}/more", "x")?
+        commit_all(b)
+        let _ = bench_git(b.repo, ["push", "--quiet", "${b.dir}/github", "HEAD:main"])
+        upgraded(b)?
+        assert publish(b)?.starts_with("Updated pull request #7.")
+        assert bot_commit(b) != first
+        assert github_git(b, ["rev-list", "--count", "main..$BOT_BRANCH"]) == "1\n"
+        assert github_git(b, ["rev-list", "--count", "$BOT_BRANCH..main"]) == "0\n"
+    }
+}
+
+test "publish: a draft while it needs work, ready once it's clean" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "check", "echo 'hello @someone'; exit 1")?
+        upgraded(b)?
+        assert publish(b)? == "Opened pull request #7. It needs work, so it is a draft."
+        let created = github_file(b, "created.json")
+        assert created.contains("\"draft\":true") && created.contains("needs work before merging") && !created.contains("@someone")
+
+        put_pull(b, "open", true, TITLE)?
+        on(b, "0.0.10", "check", "exit 0")?
+        upgraded(b)?
+        assert publish(b)? == "Updated pull request #7. It is ready for review."
+        assert github_file(b, "calls").contains("gh pr ready 7 --repo o/r\n")
+    }
+}
+
+test "publish: nothing to do when up to date or without changes" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE.replace("0.0.9", "0.0.10"))?
+        upgraded(b)?
+        assert publish(b)? == "Already on Blood 0.0.10, so there is nothing to publish."
+        // Clean, but without a pin nothing in the project changes.
+        put("${b.repo}/package.blood", "Package { name: \"app\" }\n", 420)?
+        commit_all(b)
+        b.options.from = parse_version("0.0.9")
+        upgraded(b)?
+        assert publish(b)?.starts_with("The patch is empty")
+        assert github_file(b, "calls") == "" && bot_commit(b) == ""
+    }
+}
+
+test "publish: leaves a branch alone when a person changed it" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        upgraded(b)?
+        assert publish(b)?.starts_with("Opened")
+        put_pull(b, "open", false, TITLE)?
+        let mine = "${b.dir}/mine"
+        let _ = bench_git(b.dir, ["clone", "--quiet", "--branch", BOT_BRANCH, "${b.dir}/github", mine.clone()])
+        // A changed commit of the bot, and one on top of it.
+        for words in [["commit", "--quiet", "--amend", "-m", "mine"], ["commit", "--quiet", "--allow-empty", "-m", "more"]] {
+            let _ = bench_git(mine, words.to_vec())
+            let _ = bench_git(mine, ["push", "--quiet", "--force", "origin", BOT_BRANCH])
+            let theirs = bot_commit(b)
+            std.sys.Fs.remove("${b.dir}/calls")?
+            assert publish(b)?.contains("has commits from someone else, so it is left alone")
+            assert bot_commit(b) == theirs
+            let calls = github_file(b, "calls")
+            assert !calls.contains("push") && !calls.contains("--method") && !calls.contains("ready")
+        }
+    }
+}
+
+test "publish: a closed pull request stays closed until there is another version" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        upgraded(b)?
+        put_pull(b, "closed", false, TITLE)?
+        assert publish(b)?.starts_with("Pull request #7 for this upgrade was closed")
+        assert bot_commit(b) == ""
+        put_pull(b, "closed", false, "Upgrade Blood from 0.0.8 to 0.0.9")?
+        assert publish(b)?.starts_with("Opened")
+    }
+}
+
+test "publish: refuses hostile patches before it calls GitHub" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "app", PACKAGE)?
+        std.sys.Fs.symlink("app", "${b.repo}/link")?
+        commit_all(b)
+        upgraded(b)?
+        let good = result(b, "changes.patch")?
+        let new_file = "new file mode 100644\n--- /dev/null\n+++ b/NAME\n@@ -0,0 +1 @@\n+x\n"
+        for (name, why) in [
+            (".github/workflows/x.yml", "outside the project"), ("app/.github/x", ".git or .github"), ("app/.GIT/config", ""),
+            ("../out", ""), ("app/../../out", ""), ("/etc/x", ""), ("other", "outside the project"), ("link/x", ""), (".gitmodules", "outside the project"),
+        ] {
+            let bad = "${good}diff --git a/$name b/$name\n${new_file.replace("NAME", name)}"
+            std.sys.write_text("${b.options.out}/changes.patch", bad)?
+            let said = publish_from(b, "app")?
+            assert said.starts_with("engine: ") && said.contains(why)
+            assert !std.sys.Fs.exists("${b.dir}/out")?
+        }
+        for (mode, why) in [("120000", "symbolic link"), ("160000", "")] {
+            let bad = "${good}diff --git a/app/x b/app/x\nnew file mode $mode\n--- /dev/null\n+++ b/app/x\n@@ -0,0 +1 @@\n+x\n"
+            std.sys.write_text("${b.options.out}/changes.patch", bad)?
+            let said = publish_from(b, "app")?
+            assert said.starts_with("engine: ") && said.contains(why)
+        }
+        std.sys.write_text("${b.options.out}/changes.patch", "not a patch\n")?
+        assert publish_from(b, "app")?.starts_with("engine: git apply failed")
+        assert github_file(b, "calls") == "" && bot_commit(b) == ""
+        std.sys.write_text("${b.options.out}/changes.patch", good)?
+        assert publish_from(b, "app")?.starts_with("Opened")
+        assert github_git(b, ["diff", "--name-only", "main", BOT_BRANCH]) == "app/package.blood\n"
+    }
+}
+
+test "publish: refuses results that are for another project or were changed" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "app", PACKAGE)?
+        upgraded(b)?
+        assert publish(b)? == "engine: the results are for another project folder than ."
+        let path = "${b.options.out}/report.json"
+        let good = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, good.replace("\"from\": \"0.0.9\"", "\"from\": \"0.0.9 @someone\""))?
+        assert publish_from(b, "app")?.starts_with("engine: report.json is not usable")
+        assert github_file(b, "calls") == ""
+    }
+}
+
+test "publish: only from the default branch" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        upgraded(b)?
+        let options = PublishOptions { project: b.repo.clone(), results: b.options.out.clone() }
+        for (name, value, why) in [
+            ("GITHUB_REF", "refs/heads/other", "not on refs/heads/other"), ("GITHUB_REF", "refs/tags/main", "not on refs/tags/main"),
+            ("GH_TOKEN", "", "needs the environment variable GH_TOKEN"), ("GITHUB_REPOSITORY", "o/r/../x", "must be like owner/name"),
+        ] {
+            let patch = std.sys.EnvPatch.new()
+            for (key, usual) in JOB_VARIABLES { patch = (move patch).set(key, if key == name { value } else { usual })? }
+            provide { std.sys.Env.Overlay(move patch), Runner.FakeGithub(b.dir.clone()) } {
+                let said = try { run_publish(options)? } catch {
+                    UsageError { message } => message.clone()
+                    EngineError { message } => "engine: $message"
+                }
+                assert said.contains(why)
+            }
+        }
+        assert bot_commit(b) == ""
+    }
+}
+
+test "publish: files whose line ends Git normalises" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        commit_crlf(b, "old.txt")?
+        commit_crlf(b, "untouched.txt")?
+        on(b, "0.0.10", "lint", "sed -i s/b/c/ old.txt; rm app.blood; echo x > 'a [new] file'")?
+        upgraded(b)?
+        assert publish(b)?.starts_with("Opened")
+        assert github_git(b, ["show", "$BOT_BRANCH:old.txt"]) == "a\nc\n"
+        assert github_git(b, ["diff", "--name-only", "main", BOT_BRANCH]) == "a [new] file\napp.blood\nold.txt\npackage.blood\n"
+    }
+}
+
+test "publish: a branch that moved meanwhile isn't overwritten" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        upgraded(b)?
+        let _ = github_git(b, ["branch", BOT_BRANCH, "main"])
+        let checkout = find_checkout(b.repo)?
+        let job = Job { repo: "o/r", token: "secret", ref: "refs/heads/main" }
+        let commit = bench_git(b.repo, ["commit-tree", "-p", "HEAD", "-m", "x", "HEAD^{tree}"]).trim().clone()
+        let before = bot_commit(b)
+        provide { Runner.FakeGithub(b.dir.clone()) } {
+            for old in ["", commit.clone()] {
+                let said = try { push_bot_branch(checkout, publish_env(), job, commit, old)?; "pushed" } catch {
+                    EngineError { message } => message.clone()
+                }
+                assert said.starts_with("could not push the branch $BOT_BRANCH: ")
+            }
+        }
+        assert bot_commit(b) == before
+    }
+}
+
+test "publish: repository names" {
+    for good in ["o/r", "My-Org/a.b_c", "o/.github"] { assert is_repo_name(good) }
+    for bad in ["", "o", "o/", "/r", "o/r/x", "o/..", "o/r?x", "o/r x", "o/r\n", "ö/r"] { assert !is_repo_name(bad) }
+}
