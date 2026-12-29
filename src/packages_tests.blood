@@ -1,0 +1,127 @@
+namespace transfuse
+
+const NEEDS_FETCH: str = "package.lock: bsqlite (blake3:...): missing or invalid package provenance receipt for bsqlite; run blood pkg fetch"
+const WRONG_LOCK: str = "package.lock: `image` exceeds its package.blood edge: the ref pin (expected refs/tags/v0.0.25 for toolchain 0.0.25; run blood pkg update)"
+
+/// `stop MESSAGE` ends a command the way the compiler does when it can't load the packages.
+const PACKAGES_STOP: str = r#"
+stop() {
+  case $name in
+  test) echo '{"choices":[],"exclusions":[],"refusals":[{"name":"request","why":"'"$1"'"}],"picked":0,"passed":0,"failed":0,"skipped":0,"refused":1,"omitted":0,"exit_code":2}'; exit 2 ;;
+  pkg) echo "pkg: $1" >&2; exit 1 ;;
+  *) echo "error: $1" >&2; exit 1 ;;
+  esac
+}
+"#
+
+/// `check` and `test` stop unless `pkg fetch` ran in the same HOME.
+const PACKAGES_NEEDED: str = r#"
+case "$name $2" in
+"pkg fetch") touch "$HOME/fetched" ;;
+check*|test*) [ -f "$HOME/fetched" ] || stop 'MESSAGE' ;;
+esac
+"#
+
+const CODE_ERROR: str = "echo '[check] rejected type_mismatch: expected `u64`, found `str`' >&2; echo 'error: 1 definition(s) refused' >&2; exit 1"
+
+/// What every command of compiler `version` does first.
+priv fn packages_first(b: Bench, version: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    on(b, version, "all", FAKE_HELPERS.concat(PACKAGES_STOP).concat(script))?
+}
+
+priv fn packages_needed(b: Bench) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    for version in ["0.0.9", "0.0.10"] { packages_first(b, version, PACKAGES_NEEDED.replace("MESSAGE", NEEDS_FETCH))? }
+}
+
+test "packages: they are fetched before the first check and before the last one" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        packages_needed(b)?
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean && report.no_baseline == ""
+        assert report.commands[0].phase == .Before && report.commands[0].command == "pkg fetch" && report.commands[0].ok
+        assert report.commands[4].phase == .Upgrade && report.commands[4].command == "pkg fetch" && report.commands[4].ok
+        assert !result(b, "pr_body.md")?.contains("No baseline")
+    }
+}
+
+test "packages: a check that passed before and fails after has new errors" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        packages_needed(b)?
+        on(b, "0.0.10", "check", CODE_ERROR)?
+        on(b, "0.0.10", "test", "tests '\"Failed\"'")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork && report.no_baseline == ""
+        assert names(report.failures.new) == "check:whole,test:app.one"
+        assert report.failures.new[0].detail.contains("type_mismatch")
+        assert names(report.failures.already_failing) == "" && names(report.failures.not_judged) == ""
+        assert result(b, "pr_body.md")?.contains("### New failures (2)")
+    }
+}
+
+test "packages: without a baseline later failures are not judged, and the results say why" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        packages_first(b, "0.0.9", "stop '$WRONG_LOCK'")?
+        on(b, "0.0.10", "check", CODE_ERROR)?
+        on(b, "0.0.10", "test", "tests '\"Failed\"'")?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork
+        assert report.no_baseline == "blood pkg fetch with Blood 0.0.9 failed: $WRONG_LOCK"
+        assert names(report.failures.not_judged) == "check:whole,test:whole"
+        assert names(report.failures.new) == "" && names(report.failures.already_failing) == ""
+        assert result(b, "report.json")?.contains("\"no_baseline\": \"blood pkg fetch with Blood 0.0.9 failed: $WRONG_LOCK\"")
+        let body = result(b, "pr_body.md")?
+        assert body.contains("### No baseline") && body.contains(WRONG_LOCK) && !body.contains("with both compilers")
+    }
+}
+
+test "packages: a check that stops at the lock file after a good fetch is no baseline either" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        packages_first(b, "0.0.9", "[ $$name = pkg ] || stop '$NEEDS_FETCH'")?
+        on(b, "0.0.10", "check", CODE_ERROR)?
+        let report = run_upgrade(b.options)?
+        assert report.no_baseline == "blood check with Blood 0.0.9 stopped before the code: $NEEDS_FETCH"
+        assert names(report.failures.not_judged) == "check:whole"
+        // What passes now isn't called fixed: nobody saw it fail.
+        assert names(report.failures.fixed) == "" && names(report.failures.already_failing) == ""
+    }
+}
+
+test "packages: a fetch that times out leaves no baseline" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.timeout_s = 1
+        on(b, "0.0.9", "pkg", "sleep 30")?
+        on(b, "0.0.10", "check", CODE_ERROR)?
+        let report = run_upgrade(b.options)?
+        assert report.no_baseline == "blood pkg fetch with Blood 0.0.9 timed out"
+        assert names(report.failures.not_judged) == "check:whole" && names(report.failures.new) == ""
+    }
+}
+
+test "packages: a project without a lock file has nothing to fetch" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("packages")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        for version in ["0.0.9", "0.0.10"] {
+            on(b, version, "pkg", r#"[ "$2" = update ] || { echo 'pkg: manifest missing: package.lock' >&2; exit 1; }"#)?
+        }
+        let report = run_upgrade(b.options)?
+        assert report.status == .Clean && report.no_baseline == ""
+        assert report.commands[0].ok && report.commands[0].exit_code == .Some(1)
+    }
+}
