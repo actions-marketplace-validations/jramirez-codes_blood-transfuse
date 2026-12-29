@@ -604,6 +604,111 @@ test "judge: lint that only left warnings" {
     }
 }
 
+priv fn judge_unproven_detail(c: Comparison) -> str {
+    assert judge_summary(c) == "new= old= fixed= unjudged=*"
+    c.failures.not_judged[0].detail.clone()
+}
+
+test "judge: skips do not pass when the baseline says nothing" {
+    let skipped = judge_suite([judge_skip("a")])
+    let why = "tests were skipped with the new compiler, and it is not known whether they were before"
+    for before in [judge_ran(.TimedOut, "", ""), judge_exit(1, "not json", ""), judge_exit(127, "", "")] {
+        assert judge_unproven_detail(compare_tests(before, skipped)) == why
+        assert judge_unproven_detail(compare_whole("test", before, skipped, "")) == why
+        assert judge_unproven_detail(compare_tests(before, judge_excluded())) == why
+    }
+    // A failed baseline is not fixed by skipping, whether or not it skipped something else.
+    for before in [judge_suite([judge_fail("a", "boom")]), judge_suite([judge_fail("a", "boom"), judge_skip("b")])] {
+        assert judge_unproven_detail(compare_whole("test", before, skipped, "")) == why
+    }
+
+    // The same names skipped before, however they were skipped, stay good.
+    let broken = judge_suite([judge_skip("a"), judge_fail("b", "boom")])
+    assert judge_summary(compare_whole("test", broken, judge_excluded(), "")) == "new= old= fixed=* unjudged="
+    assert judge_summary(compare_whole("test", skipped, skipped, "")) == judge_nothing()
+    // The other check output has nothing to do with tests.
+    assert judge_summary(compare_whole("check", judge_exit(0, "", ""), judge_exit(0, "", ""), "")) == judge_nothing()
+}
+
+test "judge: exit 0 without a report shows no tests" {
+    let silent = judge_exit(0, "", "")
+    let why = "nothing in its output shows that tests ran with the new compiler"
+    for before in [judge_suite([judge_pass("a")]), judge_suite([judge_fail("a", "boom")]), judge_ran(.TimedOut, "", "")] {
+        assert judge_unproven_detail(compare_whole("test", before, silent, "")) == why
+        assert judge_unproven_detail(compare_tests(before, silent)) == why
+    }
+    // A report without skips stays good.
+    let passing = judge_suite([judge_pass("a")])
+    assert judge_summary(compare_tests(judge_ran(.TimedOut, "", ""), passing)) == judge_nothing()
+}
+
+priv fn judge_fix(sites: u64, remaining: u64, unported: u64, inner: str) -> str {
+    "{\"ok\":${remaining == 0},\"lint\":$inner,\"sites\":$sites,\"written\":${sites > 0},\"remaining\":$remaining,\"unported\":$unported}"
+}
+
+priv fn judge_fixable() -> str {
+    JUDGE_WARNING.replace("\"fixable\":false", "\"fixable\":true")
+}
+
+test "judge: lint that fixed something and left warnings" {
+    let inner = judge_lint(0, 1, judge_fixable())
+    let good = judge_fix(2, 1, 0, inner)
+    assert lint_left_warnings(judge_exit(1, good, ""))
+    assert lint_left_warnings(judge_exit(1, judge_fix(0, 1, 1, inner), ""))
+
+    assert !lint_left_warnings(judge_exit(0, good, ""))
+    assert !lint_left_warnings(judge_exit(1, good, "oops"))
+    let bad = [
+        judge_fix(2, 0, 0, inner),
+        good.replace("\"ok\":false", "\"ok\":true"),
+        good.replace("\"written\":true", "\"written\":false"),
+        good.replace("\"written\":true", "\"written\":1"),
+        good.replace("\"sites\":2", "\"sites\":\"2\""),
+        good.replace("\"unported\":0", "\"unported\":null"),
+        good.replace("\"unported\":0", "\"other\":0"),
+        good.replace("\"unported\":0", "\"unported\":0,\"more\":0"),
+        judge_fix(2, 1, 0, judge_lint(1, 1, judge_fixable())),
+        judge_fix(2, 1, 0, judge_lint(0, 2, judge_fixable())),
+        judge_fix(2, 1, 0, judge_lint(0, 0, "")),
+        judge_fix(2, 1, 0, judge_lint(0, 1, "{\"rule\":\"r\"}")),
+        judge_fix(2, 1, 0, "1"),
+    ]
+    for stdout in bad {
+        assert !lint_left_warnings(judge_exit(1, stdout, ""))
+    }
+}
+
+test "judge: fixes that were not applied are counted" {
+    let inner = judge_lint(1, 1, judge_fixable())
+    assert lint_unapplied(judge_exit(1, judge_fix(2, 1, 3, inner), "")) == 3
+    assert lint_unapplied(judge_exit(0, judge_fix(2, 0, 4, inner), "noise")) == 4
+    let report = judge_fix(2, 1, 3, inner)
+    assert lint_unapplied(judge_exit(2, report, "")) == 0
+    assert lint_unapplied(judge_ran(.TimedOut, report, "")) == 0
+    for stdout in ["", "nonsense", inner, "{\"unported\":3}", report.replace("\"sites\":2", "\"sites\":true")] {
+        assert lint_unapplied(judge_exit(1, stdout, "")) == 0
+    }
+}
+
+test "judge: readable lint output" {
+    let finding = "{\"rule\":\"r\",\"message\":\"m\",\"span\":{\"file\":\"a.blood\",\"line\":5,\"col\":1},\"fixable\":false}"
+    let partial = "{\"rule\":\"s\",\"span\":{\"file\":\"b.blood\"}}"
+    let report = judge_lint(0, 2, "$finding,$partial")
+    let lines = "a.blood:5:1: r: m\nb.blood: s"
+    assert readable_lint_output(judge_exit(1, report, "")) == "2 findings\n$lines"
+    assert readable_lint_output(judge_exit(1, report, "warn\n")) == "warn\n2 findings\n$lines"
+    assert readable_lint_output(judge_exit(1, judge_fix(1, 1, 0, report), "")) == "2 findings, from before the fixes\n$lines\nsites=1 remaining=1 unported=0"
+
+    let failed = "{\"route\":\"query-v2\",\"stage\":\"load\",\"ok\":false,\"diagnostics\":[\"one\",2,\"two\"],\"message\":\"not this\"}"
+    assert readable_lint_output(judge_exit(1, failed, "")) == "one\ntwo"
+    assert readable_lint_output(judge_exit(1, failed, "err")) == "err\none\ntwo"
+    assert readable_lint_output(judge_exit(1, "{\"ok\":false,\"diagnostics\":[],\"message\":\"m\",\"error\":\"e\"}", "")) == "m"
+    assert readable_lint_output(judge_exit(2, "{\"ok\":false,\"message\":1,\"error\":\"e\"}", "")) == "e"
+
+    assert readable_lint_output(judge_exit(1, "{\"ok\":false}", "err\n")) == "err\n{\"ok\":false}"
+    assert readable_lint_output(judge_exit(1, "out", "err\n")) == "err\nout"
+}
+
 test "judge: text after the JSON makes it unreadable" {
     let ran = judge_exit(0, "${judge_json_text([judge_pass("a")])}\ngarbage", "")
     assert compare_tests(judge_suite([judge_pass("a")]), ran).note == "with the new compiler, its output could not be read test by test"
