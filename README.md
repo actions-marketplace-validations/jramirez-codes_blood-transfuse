@@ -44,8 +44,8 @@ It does the mechanical part of an upgrade and lists the rest. Expect to finish t
 We tried it on eight public projects, going from Blood 0.0.21–0.0.25 to 0.0.26:
 
 - None came out ready to merge without any manual work.
-- Adding missing dependency entries is newer than most of these trials. It made `blood check` pass on both projects that have
-  finished with it so far.
+- We tried adding missing dependency entries on the four projects that needed it. `blood check` then passed on two. The other
+  two still failed, in part because some packages need powers, which the bot never grants.
 
 So the first pull request will probably be a draft. It shows the checks and tests before and after, the new failures and
 what is left to do by hand. Read all of its changes before you merge, also when everything passes: it knows only what the
@@ -55,11 +55,16 @@ If it left something that it could have done, [tell us](https://github.com/jrami
 
 ## Set it up
 
+Your project needs a `toolchain:` pin in `package.blood` or `workspace.blood`, such as `toolchain: "0.0.25"`. Without one, see
+[below](#without-a-toolchain-pin).
+
 1. Copy [`examples/blood-transfuse.yml`](examples/blood-transfuse.yml) to `.github/workflows/blood-transfuse.yml` on your
    default branch.
 2. In the repository's **Settings → Actions → General → Workflow permissions**, turn on **Allow GitHub Actions to create
    and approve pull requests**. An organization can lock this setting.
-3. Start it once by hand under **Actions → Blood upgrade → Run workflow**, or wait for the daily run.
+3. If your project needs system libraries or tools to build or test, install them in a step of the `upgrade` job, before the
+   blood-transfuse step.
+4. Start it once by hand under **Actions → Blood upgrade → Run workflow**, or wait for the daily run.
 
 When there is a newer Blood version, it pushes the branch `blood-transfuse/upgrade` and opens one pull request, or updates
 the open one. The pull request is a draft while something needs work. The full results are in the run's artifacts. As long as
@@ -82,7 +87,8 @@ project, in `.git` or `.github`, a link or a submodule.
 **Your other workflows wait for you.** For a pull request made with the default token, GitHub creates the `pull_request` runs
 but holds them until someone with write access clicks **Approve workflows to run**. Workflows for pushes and other events
 don't start at all. To avoid both, pass `publish` the token of a GitHub App or a fine-grained personal access token with write
-access to contents and pull requests:
+access to contents and pull requests. Save it under **Settings → Secrets and variables → Actions**, here as
+`BLOOD_TRANSFUSE_TOKEN`:
 
 ```yaml
       - uses: jramirez-codes/blood-transfuse/publish@v0.1.0
@@ -91,8 +97,26 @@ access to contents and pull requests:
           token: ${{ secrets.BLOOD_TRANSFUSE_TOKEN }}
 ```
 
-**Without a `toolchain:` pin**, tell the first action which version you use now, with `from: "0.0.26"` under its `with:`.
-Raise it yourself after each upgrade. A pin in `package.blood` or `workspace.blood` saves you that.
+**If the project is in a subfolder**, give both actions the same `project`:
+
+```yaml
+      - uses: jramirez-codes/blood-transfuse@v0.1.0
+        id: engine
+        with:
+          project: my/project
+      # and in the publish job
+      - uses: jramirez-codes/blood-transfuse/publish@v0.1.0
+        with:
+          project: my/project
+          results: ${{ runner.temp }}/results
+```
+
+#### Without a toolchain pin
+
+Tell the first action which version you use now, with `from: "0.0.26"` under its `with:`. Raise it yourself after each
+upgrade. A pin saves you that.
+
+#### Inputs
 
 | Input | Action | Default |
 |---|---|---|
@@ -110,7 +134,11 @@ leaves no report.
 ### Limits
 
 - One project per repository, on github.com, and only from the default branch.
-- Linux runners on x86_64 or arm64 with Ubuntu 24.04 or newer.
+- Linux runners on x86_64 or arm64 with Ubuntu 24.04 or newer. GitHub's own have all it needs. A self-hosted one needs `git`,
+  `curl` and Clang 16 or newer for `upgrade`, and `git`, `curl`, `gh` and `prlimit` for `publish`.
+- If your repository or organization only allows chosen actions, allow `jramirez-codes/blood-transfuse**@*` and
+  `actions/*`.
+- Submodules are empty in the copy that it upgrades, so a project that needs them to build can't be judged.
 - If someone else adds commits to `blood-transfuse/upgrade`, it leaves the branch alone. Merge the pull request or delete the
   branch to get the next one.
 - If your default branch changes during a run, that run publishes nothing. The next one does.
@@ -133,7 +161,19 @@ leaves no report.
 
 ## Run it
 
-You need Linux on x86_64 or arm64, `git`, `curl` and Clang 16 or newer. In a Git checkout without uncommitted changes:
+You need Linux on x86_64 or arm64, `git`, `curl` and Clang 16 or newer. Download the program and check it.
+On arm64, set `arch=arm64`:
+
+```sh
+arch=x86_64
+releases=https://github.com/jramirez-codes/blood-transfuse/releases
+version=$(curl -fsSL -o /dev/null -w '%{url_effective}' $releases/latest | sed 's|.*/v||')
+file=blood-transfuse-$version-linux-$arch
+curl -fL -O "$releases/download/v$version/$file" -O "$releases/download/v$version/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt && install -D "$file" ~/.local/bin/blood-transfuse
+```
+
+Then, in a Git checkout without uncommitted changes, with `~/.local/bin` on your `PATH`:
 
 ```sh
 blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps]
