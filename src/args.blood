@@ -8,6 +8,8 @@ pub struct Options {
     /// For each `blood` command.
     pub timeout_s: u64 = 900
     pub toolchains: Option<str> = .None
+    /// Whether to add the dependency entries the new compiler asks for.
+    pub add_deps: bool = true
 }
 
 /// For `blood-transfuse publish`.
@@ -25,7 +27,7 @@ pub enum Action {
 }
 
 pub const HELP: str = """
-    usage: blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR]
+    usage: blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps]
            blood-transfuse publish [PROJECT_DIR] [--results DIR]
     Upgrades a copy of a Blood project to a newer compiler and writes a patch, a report and a pull request text.
 
@@ -34,6 +36,7 @@ pub const HELP: str = """
       --out DIR          where to write the results (default: .blood-transfuse)
       --timeout SECONDS  time limit for each blood command (default: 900)
       --toolchains DIR   folder to keep downloaded compilers in (default: a temporary one)
+      --no-add-deps      don't add missing dependency entries to package.blood
       -h, --help         show this help
       --version          show the version
 
@@ -69,6 +72,13 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
             if (try arg.find("=")).ok() is .Some(at) {
                 name = arg[0..at].clone()
                 attached = .Some(arg[at + 1..].clone())
+            }
+            if name == "--no-add-deps" {
+                if attached.is_some() { fail UsageError { message: "$name takes no value" } }
+                if given.contains(name) { fail UsageError { message: "$name is given twice" } }
+                given.push("$name")
+                options.add_deps = false
+                continue
             }
             if !args_takes_value(name) { fail UsageError { message: "unknown option \"$arg\"" } }
             if given.contains(name) { fail UsageError { message: "$name is given twice" } }

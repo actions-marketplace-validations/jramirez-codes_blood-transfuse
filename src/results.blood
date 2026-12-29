@@ -85,7 +85,7 @@ pub fn parse_report(text: str) -> Report fails { EngineError } {
     let failures = report.failures
     if report.status == .UpToDate {
         if from < to { fail results_unusable("it says up_to_date, but `from` is older than `to`") }
-        if !report.commands.is_empty() || why != "" || !report.comparisons.is_empty() || !report.manual_work.is_empty()
+        if !report.commands.is_empty() || why != "" || !report.comparisons.is_empty() || !report.manual_work.is_empty() || !report.added_deps.is_empty()
             || !failures.new.is_empty() || !failures.already_failing.is_empty() || !failures.fixed.is_empty()
             || !failures.not_judged.is_empty() {
             fail results_unusable("it says up_to_date, but lists work")

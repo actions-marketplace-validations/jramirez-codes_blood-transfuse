@@ -192,6 +192,16 @@ test "results: why there is no baseline" {
     assert results_test_refused(current) == "report.json is not usable: it says up_to_date, but lists work"
 }
 
+test "results: added dependency entries" {
+    let added = AddedDep { file: "package.blood", package: "exec", list: .Deps }
+    let report = results_test_clean()
+    report.added_deps.push(added.clone())
+    assert results_test_refused(report) == ""
+    let current = results_test_current()
+    current.added_deps.push(move added)
+    assert results_test_refused(current) == "report.json is not usable: it says up_to_date, but lists work"
+}
+
 priv fn results_test_entry(old: str, new: str, name: str) -> str {
     ":$old $new aaaaaaa bbbbbbb M\0$name\0"
 }

@@ -1,0 +1,246 @@
+namespace transfuse
+
+const MISSING_UI: str = "[check] rejected undeclared_dep: `ui.tokens.PackedColor` belongs to package `ui.tokens`, which package `ccsync`'s `package.blood` does not list in `deps`: declare a `Dep` for `ui.tokens` with its `source` (ccsync.screen.Palette) (in screen.blood:150:1)"
+
+const MISSING_EXEC: str = "[check] rejected undeclared_dep: `exec.NoSources` belongs to package `exec`, which package `cli`'s `package.blood` does not list in `deps`: add `Dep { name: \"exec\" }` (cli_main.run_once) at pkg/cli/main.blood:262:29 (expr 11)"
+
+const MISSING_ARTERY: str = "[check] rejected undeclared_dep: `artery.diagnostics.Events` belongs to package `artery.diagnostics`, which package `artery.links`'s `package.blood` does not list in `deps` or `test_deps`: add `Dep { name: \"artery.diagnostics\" }` (artery.links.answered) (in packages/artery-links/links_tests.blood:213:1)"
+
+const MISSING_MOVE: str = "[check] rejected undeclared_dep: `b.two` belongs to package `b`, which package `a`'s `package.blood` lists only in `test_deps`: move `Dep { name: \"b\" }` from `test_deps` to `deps` (a.four) at a/a.blood:3:24 (expr 1)"
+
+const MISSING_QUOTE: str = "\n --> file:1:2\n  |\n1 | code"
+
+priv fn missing_checked(diagnostics: [str]) -> MissingDeps {
+    let quoted = [std.json.encode(element.clone()) for element in diagnostics]
+    missing_deps(judge_exit(1, "{\"ok\":false,\"diagnostics\":[${std.text.join(quoted, ",")}]}", ""))
+}
+
+priv fn missing_message(user: str, package: str, lists: str) -> str {
+    "[check] rejected undeclared_dep: `x.Y` belongs to package `$package`, which package `$user`'s `package.blood` does not list in $lists: add it"
+}
+
+priv fn missing_entry(user: str, package: str, list: DepList) -> MissingDep {
+    MissingDep { user: user.clone(), package: package.clone(), list }
+}
+
+priv fn missing_expect_one(message: str, user: str, package: str, list: DepList) {
+    let found = missing_checked([message.clone()])
+    let expected = [missing_entry(user, package, list)]
+    assert found.deps == expected
+    assert found.unread.is_empty()
+}
+
+priv fn missing_expect_unread(message: str) {
+    let found = missing_checked([message.clone()])
+    assert found.deps.is_empty()
+    assert found.unread.len() == 1
+}
+
+priv fn missing_expect_nothing(found: MissingDeps) {
+    assert found.deps.is_empty()
+    assert found.unread.is_empty()
+}
+
+priv fn missing_said(stdout: str) -> Ran {
+    judge_exit(0, stdout, "")
+}
+
+priv fn missing_info(name: str, source: str) -> Ran {
+    missing_said("{\"ok\":true,\"command\":\"info\",\"name\":\"$name\",\"version\":\"0.1.0\",\"source\":$source,\"test_only\":false,\"deps\":[],\"caps\":[],\"allow_ffi\":false,\"cached\":false}")
+}
+
+test "missing: package names" {
+    for name in ["ui.tokens", "_x", "a-b", "a", "a1._b-2"] {
+        assert is_package_name(name)
+    }
+    for name in ["", ".a", "a..b", "a.", "1a", "a.1", "-a", "--caps", "a b", "a/b", "é", "aé", "a\nb", "a'b"] {
+        assert !is_package_name(name)
+    }
+}
+
+test "missing: a package name is at most 128 bytes" {
+    let name = ""
+    for _ in 0..128 {
+        name.push("a")
+    }
+    assert is_package_name(name)
+    name.push("a")
+    assert !is_package_name(name)
+}
+
+test "missing: each real message" {
+    missing_expect_one(MISSING_UI, "ccsync", "ui.tokens", .Deps)
+    missing_expect_one(MISSING_EXEC, "cli", "exec", .Deps)
+    missing_expect_one(MISSING_ARTERY, "artery.links", "artery.diagnostics", .TestDeps)
+    missing_expect_one(MISSING_MOVE, "a", "b", .Deps)
+    missing_expect_one("$MISSING_UI$MISSING_QUOTE", "ccsync", "ui.tokens", .Deps)
+}
+
+test "missing: the same pair twice" {
+    let code = missing_message("app", "lib", "`deps`")
+    let tests = missing_message("app", "lib", "`deps` or `test_deps`")
+    let only_tests = [missing_entry("app", "lib", .TestDeps)]
+    let both = [missing_entry("app", "lib", .Deps)]
+    assert missing_checked([tests.clone(), tests.clone()]).deps == only_tests
+    assert missing_checked([tests.clone(), code.clone()]).deps == both
+    assert missing_checked([code.clone(), tests.clone()]).deps == both
+    assert missing_checked([code.clone(), code.clone()]).deps == both
+}
+
+test "missing: two pairs keep their order" {
+    let found = missing_checked([MISSING_EXEC, MISSING_UI, MISSING_EXEC])
+    let expected = [missing_entry("cli", "exec", .Deps), missing_entry("ccsync", "ui.tokens", .Deps)]
+    assert found.deps == expected
+    let other = missing_checked([missing_message("a", "c", "`deps`"), missing_message("b", "c", "`deps`")])
+    let both = [missing_entry("a", "c", .Deps), missing_entry("b", "c", .Deps)]
+    assert other.deps == both
+}
+
+test "missing: other errors and quoted lines are ignored" {
+    let quoted = "[check] rejected type_mismatch: expected ...\n --> a.blood:1:2\n  |\n1 | $MISSING_UI"
+    missing_expect_nothing(missing_checked([quoted]))
+    missing_expect_nothing(missing_checked(["error: 1 definition(s) refused\n$MISSING_UI"]))
+    missing_expect_nothing(missing_checked([" $MISSING_UI"]))
+    missing_expect_nothing(missing_checked([]))
+    let found = missing_checked(["$MISSING_EXEC\n$MISSING_UI"])
+    let expected = [missing_entry("cli", "exec", .Deps)]
+    assert found.deps == expected
+}
+
+test "missing: hostile names are not packages" {
+    let long = ""
+    for _ in 0..129 {
+        long.push("a")
+    }
+    for name in ["--caps", "../x", "a\nb", "a b", "a\"b", "a'b", "a`b", "", long] {
+        missing_expect_unread(missing_message("app", name, "`deps`"))
+        missing_expect_unread(missing_message(name, "lib", "`deps`"))
+    }
+}
+
+test "missing: messages that don't match" {
+    missing_expect_unread("[check] rejected undeclared_dep: ")
+    missing_expect_unread("[check] rejected undeclared_dep: `x.Y` belongs to package `lib`, which package `app`'s")
+    missing_expect_unread("[check] rejected undeclared_dep: `x.Y` belongs to package `lib`, which package `app`'s `package.blood` does not list in `deps`")
+    missing_expect_unread("[check] rejected undeclared_dep: `x.Y` belongs to package `lib`, which package `app`'s `package.blood` does not list in `deps` or `test_deps`")
+    missing_expect_unread(missing_message("app", "lib", "`test_deps`"))
+    missing_expect_unread(missing_message("app", "app", "`deps`"))
+    missing_expect_unread(MISSING_MOVE.replace("only in `test_deps`", "only in `deps`"))
+    missing_expect_unread(MISSING_MOVE.replace("`test_deps`: move", "`test_deps` or `deps`: move"))
+    missing_expect_unread("[check] rejected undeclared_dep: `a`b` belongs to package `lib`, which package `app`'s `package.blood` does not list in `deps`: add it")
+    missing_expect_unread("[check] rejected undeclared_dep: x `x.Y` belongs to package `lib`, which package `app`'s `package.blood` does not list in `deps`: add it")
+}
+
+test "missing: an unread error is kept once and shortened" {
+    let long = "[check] rejected undeclared_dep: "
+    for _ in 0..100 {
+        long.push("0123456789")
+    }
+    let found = missing_checked([long.clone(), "$long\nsecond"])
+    let expected = [shorten(long, 300)]
+    assert found.unread == expected
+}
+
+test "missing: output without diagnostics" {
+    let quoted = std.json.encode(MISSING_UI.clone())
+    for stdout in ["", "not json", "[]", "{}", "{\"diagnostics\":$quoted}", "{\"diagnostics\":{\"a\":$quoted}}", "{\"diagnostics\":[$quoted,1]}"] {
+        missing_expect_nothing(missing_deps(judge_exit(1, stdout, "")))
+    }
+    missing_expect_nothing(missing_deps(Ran { outcome: .Exited(1), stdout: [0xff, 0xfe] }))
+    let report = "{\"diagnostics\":[$quoted]}"
+    missing_expect_nothing(missing_deps(judge_ran(.TimedOut, report, "")))
+    missing_expect_nothing(missing_deps(judge_ran(.Signalled(9), report, "")))
+}
+
+test "missing: a refused workspace" {
+    let refused = judge_exit(1, "{\"route\":\"query-v2\",\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"c/package.blood: dependency cycle involving 'c' and 'ws.b'\"}", "")
+    let expected: Option<str> = .Some("c/package.blood: dependency cycle involving 'c' and 'ws.b'")
+    assert workspace_refusal(refused) == expected
+    for stdout in ["", "{\"ok\":true,\"error\":\"workspace_refused\",\"message\":\"m\"}", "{\"ok\":false,\"error\":\"no_project\",\"message\":\"m\"}", "{\"ok\":false,\"error\":\"workspace_refused\",\"message\":1}", "[\"workspace_refused\"]"] {
+        assert workspace_refusal(judge_exit(1, stdout, "")) is .None
+    }
+}
+
+test "missing: where a package comes from" {
+    let member = missing_info("ws.a", "{\"kind\":\"workspace\",\"path\":\"a\"}")
+    let expected: PackageHome = .Member("a")
+    assert package_home(member, "ws.a") == expected
+    let official = missing_info("toml", "{\"kind\":\"git\",\"url\":\"https://github.com/anomalyco/blood.git\",\"rev\":\"5e39\",\"commit\":\"5e39\",\"path\":\"pkg/toml\",\"hash\":\"blake3:8a\"}")
+    assert package_home(official, "toml") == .Official
+}
+
+test "missing: a package from anywhere else" {
+    let unknown = judge_exit(1, "{\"ok\":false,\"code\":\"error\",\"exit_code\":1,\"command\":\"info\",\"error\":\"package 'nonsuch' not found in package.lock or workspace\"}", "")
+    assert package_home(unknown, "nonsuch") == .Other
+    for source in ["{\"kind\":\"git\",\"url\":\"https://github.com/anomalyco/blood\"}", "{\"kind\":\"git\",\"url\":\"https://example.com/blood.git\"}", "{\"kind\":\"git\"}", "{\"kind\":\"workspace\"}", "{\"kind\":\"workspace\",\"path\":1}", "{\"kind\":\"path\",\"path\":\"a\"}", "\"workspace\""] {
+        assert package_home(missing_info("a", source), "a") == .Other
+    }
+    let member = missing_info("a", "{\"kind\":\"workspace\",\"path\":\"a\"}")
+    assert package_home(member, "b") == .Other
+    let failed = Ran { outcome: .Exited(1), stdout: member.stdout.clone() }
+    assert package_home(failed, "a") == .Other
+    let not_ok = missing_said("{\"ok\":false,\"name\":\"a\",\"source\":{\"kind\":\"workspace\",\"path\":\"a\"}}")
+    assert package_home(not_ok, "a") == .Other
+}
+
+test "missing: the official packages" {
+    let catalog = "{\"schema_version\":1,\"ok\":true,\"command\":\"search\",\"query\":\"\",\"count\":2,\"total\":119,\"packages\":[{\"name\":\"arrow\",\"category\":\"Data formats\",\"summary\":\"x\",\"early\":true,\"external\":true,\"caps\":[],\"ffi\":\"none\",\"add\":\"blood pkg add arrow\"},{\"name\":\"objc\",\"external\":false},{\"name\":\"--caps\",\"external\":true},{\"name\":1,\"external\":true},{\"name\":\"jni\"},\"toml\"]}"
+    let expected: Vec<str> = ["arrow"]
+    assert official_packages(missing_said(catalog)) == expected
+    assert official_packages(judge_exit(1, catalog, "")).is_empty()
+    for stdout in ["", "{\"ok\":false,\"packages\":[{\"name\":\"a\",\"external\":true}]}", "{\"ok\":true,\"packages\":{\"a\":{\"name\":\"a\",\"external\":true}}}", "{\"ok\":true}"] {
+        assert official_packages(missing_said(stdout)).is_empty()
+    }
+}
+
+test "missing: an update that did not exit" {
+    assert update_refusal(judge_ran(.TimedOut, "", "")) == "blood pkg update timed out"
+    assert update_refusal(judge_ran(.Signalled(9), "", "")) == "blood pkg update was stopped by signal 9"
+    assert update_refusal(judge_ran(.CouldNotRun("no\r\nfile"), "", "")) == "blood pkg update could not run: no  file"
+}
+
+test "missing: an update that asks for powers" {
+    let real = "{\"ok\":false,\"code\":\"authority_required\",\"exit_code\":3,\"command\":\"update\",\"error\":\"authority approval required (no files modified)\",\"required\":[{\"name\":\"bls\",\"manifest\":\"a/package.blood\",\"direct\":true,\"test_only\":false,\"caps\":[],\"allow_ffi\":true,\"ffi_summary\":\"ffi (0 c_sources, 1 lib)\",\"snippet\":\"Dep { name: \\\"bls\\\", source: .Blood, allow_ffi: true }\",\"cli_flags\":\"--allow-ffi\"}]}"
+    assert update_refusal(judge_exit(3, real, "")) == "it asks for powers, which are never given automatically: bls needs allow_ffi: true"
+    let several = "{\"code\":\"authority_required\",\"required\":[{\"name\":\"a\",\"caps\":[\"Clock\",\".Fs\",1],\"allow_ffi\":true},{\"name\":\"b\",\"caps\":[\"Net\"],\"allow_ffi\":false},{\"name\":\"c\",\"caps\":\"Fs\"}]}"
+    assert update_refusal(judge_exit(3, several, "")) == "it asks for powers, which are never given automatically: a needs caps: [.Clock, .Fs] and allow_ffi: true; b needs caps: [.Net]; c needs approval"
+    let wrong = "{\"code\":\"authority_required\",\"required\":\"bls\",\"error\":\"approval required\"}"
+    assert update_refusal(judge_exit(3, wrong, "")) == "blood pkg update refused it: approval required"
+}
+
+test "missing: an update that says why" {
+    let real = "{\"ok\":false,\"code\":\"error\",\"exit_code\":1,\"command\":\"update\",\"error\":\"a/package.blood: a/package.blood: dependency 'b' requires capability .Fs, not granted in Dep { name: \\\"b\\\", caps: [...] }\"}"
+    assert update_refusal(judge_exit(1, real, "")) == "blood pkg update refused it: a/package.blood: a/package.blood: dependency 'b' requires capability .Fs, not granted in Dep { name: \"b\", caps: [...] }"
+    assert update_refusal(judge_exit(1, "{\"error\":\"one\\ntwo\"}", "")) == "blood pkg update refused it: one two"
+}
+
+test "missing: an update that says nothing readable" {
+    for stdout in ["", "not json", "[]", "{}", "{\"error\":1}"] {
+        assert update_refusal(judge_exit(2, stdout, "")) == "blood pkg update failed with exit code 2"
+    }
+}
+
+test "missing: a long refusal is one short line" {
+    let long = ""
+    for _ in 0..300 {
+        long.push("é1234567\n")
+    }
+    let said = update_refusal(judge_ran(.CouldNotRun(long.clone()), "", ""))
+    assert said.len() <= 1000
+    assert said.starts_with("blood pkg update could not run: é")
+    assert said.contains("bytes left out")
+    assert !said.contains("\n")
+}
+
+test "missing: why a check doesn't tell" {
+    let none: Option<str> = .None
+    assert missing_unknown(judge_exit(0, "", "")) == none
+    assert missing_unknown(judge_exit(1, "{\"diagnostics\":[]}", "")) == none
+    assert missing_unknown(judge_exit(1, "{\"diagnostics\":[1]}", "")) == .Some("blood check gave no readable result and exit code 1")
+    assert missing_unknown(judge_exit(2, "", "")) == .Some("blood check gave no readable result and exit code 2")
+    let refused = "{\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"one\\ntwo\"}"
+    assert missing_unknown(judge_exit(1, refused, "")) == .Some("blood check refused to read the workspace: one two")
+    assert missing_unknown(judge_ran(.TimedOut, "{\"diagnostics\":[]}", "")) == .Some("blood check timed out")
+    assert missing_unknown(judge_ran(.Signalled(9), "", "")) == .Some("blood check was stopped by signal 9")
+    assert missing_unknown(judge_ran(.CouldNotRun("no file"), "", "")) == .Some("blood check could not run: no file")
+}

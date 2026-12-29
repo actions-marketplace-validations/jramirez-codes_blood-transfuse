@@ -132,7 +132,7 @@ test "engine: a clean upgrade" {
         assert report.status == .Clean
         assert !report.pin_held
         assert calls(b, "0.0.9") == "pkg fetch\ncheck\n--json test\n"
-        assert calls(b, "0.0.10") == "pkg update\npkg fetch\n--json rewrite --to 0.0.10 --from 0.0.9 --apply --allow-dirty\n--json lint --fix\ncheck\n--json test\n"
+        assert calls(b, "0.0.10") == "pkg update\npkg fetch\n--json rewrite --to 0.0.10 --from 0.0.9 --apply --allow-dirty\n--json check --all-errors\n--json lint --fix\ncheck\n--json test\n"
         assert result(b, "report.json")?.contains("\"status\": \"clean\"")
         assert result(b, "pr_body.md")?.contains("from 0.0.9 to 0.0.10")
 

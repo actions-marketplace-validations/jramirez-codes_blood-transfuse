@@ -1,0 +1,305 @@
+namespace transfuse
+
+/// How an error about a missing entry starts.
+const MISSING_PREFIX: str = "[check] rejected undeclared_dep: "
+
+/// The one place `blood pkg info` may name for a package of Blood's own.
+const MISSING_OFFICIAL_URL: str = "https://github.com/anomalyco/blood.git"
+
+/// The longest an error that can't be read is kept, and the longest a refusal may be.
+const MISSING_UNREAD_BYTES: u64 = 300
+const MISSING_REFUSAL_BYTES: u64 = 1000
+
+/// The package.blood of package `user` lacks an entry for `package`. Both are valid package names.
+@derive(Eq, Show)
+pub struct MissingDep {
+    pub user: str
+    pub package: str
+    /// `TestDeps` when only tests use it.
+    pub list: DepList
+}
+
+pub struct MissingDeps {
+    pub deps: Vec<MissingDep> = []
+    /// Errors about missing entries that can't be read or name something that is no package.
+    pub unread: Vec<str> = []
+}
+
+/// Where a package comes from, as far as this program may add an entry for it.
+@derive(Eq, Show)
+pub enum PackageHome {
+    /// In this workspace, in `folder` from its root.
+    Member { folder: str }
+    /// Fetched from Blood's own repository.
+    Official
+    Other
+}
+
+/// Whether `name` is a package name by Blood's rules.
+pub fn is_package_name(name: str) -> bool {
+    if name.len() > 128 {
+        return false
+    }
+    // Whether the next byte starts a part between dots. Still true at the end of "" and "a.".
+    let start = true
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if start {
+            if !std.text.is_ascii_alpha(byte) && byte != '_' {
+                return false
+            }
+            start = false
+        } else if byte == '.' {
+            start = true
+        } else if !std.text.is_ascii_alnum(byte) && byte != '_' && byte != '-' {
+            return false
+        }
+    }
+    !start
+}
+
+/// The missing entries in a run of `blood --json check --all-errors`, one for each pair of packages.
+pub fn missing_deps(ran: Ran) -> MissingDeps {
+    let found = MissingDeps {}
+    let lines: Vec<str> = []
+    for text in missing_diagnostics(ran) ?? [] {
+        // Only the start counts: later lines quote the project's code.
+        if text.starts_with(MISSING_PREFIX) {
+            let end = text.find("\n") ?? text.len()
+            lines.push(text[0..end].clone())
+        }
+    }
+    for line in lines {
+        match missing_read(line) {
+            .Some(dep) => missing_add(mut found.deps, dep),
+            .None => {
+                let short = shorten(line, MISSING_UNREAD_BYTES)
+                if !found.unread.contains(short) {
+                    found.unread.push(move short)
+                }
+            },
+        }
+    }
+    found
+}
+
+/// Why a run of `blood --json check` doesn't tell what is missing, if it doesn't. One that exited
+/// with 0 found no errors at all.
+pub fn missing_unknown(ran: Ran) -> Option<str> {
+    if ran.outcome == .Exited(0) || missing_diagnostics(ran) is .Some(_) {
+        return .None
+    }
+    let why = match ran.outcome {
+        .Exited(code) => match workspace_refusal(ran) {
+            .Some(message) => "blood check refused to read the workspace: $message",
+            .None => "blood check gave no readable result and exit code $code",
+        },
+        .Signalled(number) => "blood check was stopped by signal $number",
+        .TimedOut => "blood check timed out",
+        .CouldNotRun(reason) => "blood check could not run: $reason",
+    }
+    .Some(missing_line(why))
+}
+
+/// The errors of a run of `blood --json check` that exited, or `.None` if they can't be read.
+priv fn missing_diagnostics(ran: Ran) -> Option<Vec<str>> {
+    if !(ran.outcome is .Exited(_)) {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    let .Some(result) = parsed else { return .None }
+    let .Some(diagnostics) = result.get_view("diagnostics") else { return .None }
+    if !diagnostics.is_array() {
+        return .None
+    }
+    let texts: Vec<str> = []
+    for i in 0..diagnostics.len() {
+        let .Some(element) = diagnostics.at_view(i) else { return .None }
+        let .Some(text) = element.as_str() else { return .None }
+        texts.push(text.clone())
+    }
+    .Some(texts)
+}
+
+/// Why `blood --json check` refused to read the workspace at all, if it did.
+pub fn workspace_refusal(ran: Ran) -> Option<str> {
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    let .Some(result) = parsed else { return .None }
+    if missing_bool(result, "ok") != .Some(false) {
+        return .None
+    }
+    let .Some(error) = judge_text(result, "error") else { return .None }
+    if error != "workspace_refused" {
+        return .None
+    }
+    judge_text(result, "message")
+}
+
+/// What a run of `blood --json pkg info NAME` says about package `name`.
+pub fn package_home(ran: Ran, name: str) -> PackageHome {
+    let .Some(result) = missing_success(ran) else { return .Other }
+    let .Some(told) = judge_text(result, "name") else { return .Other }
+    if told != name {
+        return .Other
+    }
+    let .Some(source) = result.get_view("source") else { return .Other }
+    let .Some(kind) = judge_text(source, "kind") else { return .Other }
+    if kind == "workspace" {
+        return match judge_text(source, "path") {
+            .Some(path) => .Member(path.clone()),
+            .None => .Other,
+        }
+    }
+    if kind == "git" && judge_text(source, "url") is .Some(url) && url == MISSING_OFFICIAL_URL {
+        return .Official
+    }
+    .Other
+}
+
+/// The names in the catalog that `blood --json pkg search` prints, without those that can only be
+/// used inside Blood's own workspace.
+pub fn official_packages(ran: Ran) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(result) = missing_success(ran) else { return names }
+    let .Some(packages) = result.get_view("packages") else { return names }
+    if !packages.is_array() {
+        return names
+    }
+    for i in 0..packages.len() {
+        let .Some(package) = packages.at_view(i) else { continue }
+        if missing_bool(package, "external") != .Some(true) {
+            continue
+        }
+        if judge_text(package, "name") is .Some(name) && is_package_name(name) {
+            names.push(name.clone())
+        }
+    }
+    names
+}
+
+/// Why `blood pkg update` failed, on one line. When it asks for powers, all it asks for.
+pub fn update_refusal(ran: Ran) -> str {
+    let why = match ran.outcome {
+        .Exited(code) => missing_refused(ran.stdout, code),
+        .Signalled(number) => "blood pkg update was stopped by signal $number",
+        .TimedOut => "blood pkg update timed out",
+        .CouldNotRun(reason) => "blood pkg update could not run: $reason",
+    }
+    missing_line(why)
+}
+
+/// `why` on one line of at most `MISSING_REFUSAL_BYTES`.
+priv fn missing_line(why: str) -> str {
+    let line = why.replace("\n", " ").replace("\r", " ")
+    if line.len() <= MISSING_REFUSAL_BYTES {
+        return line
+    }
+    // The room left over is for the line `shorten` puts in, which must not break this one.
+    shorten(line, MISSING_REFUSAL_BYTES - 50).replace("\n", " ")
+}
+
+/// Reads the first line of an error that starts with `MISSING_PREFIX`.
+priv fn missing_read(line: str) -> Option<MissingDep> {
+    let told: str = line[MISSING_PREFIX.len()..line.len()].clone()
+    // The names are between backticks, so none of them can hold one.
+    let parts = told.split("`")
+    if parts.len() < 11 || parts[0] != "" || parts[2] != " belongs to package " || parts[4] != ", which package " {
+        return .None
+    }
+    if parts[6] != "'s " || parts[7] != "package.blood" {
+        return .None
+    }
+    // Other code uses an entry that is only for tests: `deps` lacks it.
+    let for_tests = parts[8] == " lists only in " && parts[9] == "test_deps"
+    if !for_tests && (parts[8] != " does not list in " || parts[9] != "deps") {
+        return .None
+    }
+    let list: DepList = .Deps
+    if for_tests {
+        if !parts[10].starts_with(": ") { return .None }
+    } else if !parts[10].starts_with(": ") {
+        if parts.len() < 13 || parts[10] != " or " || parts[11] != "test_deps" || !parts[12].starts_with(": ") {
+            return .None
+        }
+        list = .TestDeps
+    }
+    if !is_package_name(parts[3]) || !is_package_name(parts[5]) || parts[3] == parts[5] {
+        return .None
+    }
+    .Some(MissingDep { user: parts[5].clone(), package: parts[3].clone(), list })
+}
+
+/// Adds `dep`, or merges it into the entry for the same pair. Tests only holds if every error says so.
+priv fn missing_add(mut deps: Vec<MissingDep>, dep: MissingDep) {
+    for old in mut deps {
+        if old.user == dep.user && old.package == dep.package {
+            if dep.list == .Deps {
+                old.list = .Deps
+            }
+            return
+        }
+    }
+    deps.push(MissingDep { user: dep.user.clone(), package: dep.package.clone(), list: dep.list })
+}
+
+priv fn missing_bool(object: std.json.Value, key: str) -> Option<bool> {
+    let .Some(value) = object.get_view(key) else { return .None }
+    value.as_bool()
+}
+
+/// The result of a run that exited with 0 and says `ok`.
+priv fn missing_success(ran: Ran) -> Option<std.json.Value> {
+    if ran.outcome != .Exited(0) {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    let .Some(result) = parsed else { return .None }
+    if missing_bool(result, "ok") != .Some(true) {
+        return .None
+    }
+    .Some(move result)
+}
+
+/// What the result of a `blood pkg update` that exited says about why.
+priv fn missing_refused(stdout: [u8], code: u64) -> str {
+    let failed = "blood pkg update failed with exit code $code"
+    let parsed: Option<std.json.Value> = judge_json(stdout)
+    let .Some(result) = parsed else { return failed }
+    if judge_text(result, "code") is .Some(kind) && kind == "authority_required" && result.get_view("required") is .Some(required) && required.is_array() {
+        let asked: Vec<str> = []
+        for i in 0..required.len() {
+            if required.at_view(i) is .Some(package) {
+                asked.push(missing_powers(package))
+            }
+        }
+        return "it asks for powers, which are never given automatically: ${std.text.join(asked, "; ")}"
+    }
+    match judge_text(result, "error") {
+        .Some(error) => "blood pkg update refused it: $error",
+        .None => failed,
+    }
+}
+
+/// One element of `required`, as "NAME needs POWERS".
+priv fn missing_powers(package: std.json.Value) -> str {
+    let name = judge_text(package, "name") ?? "an unnamed package"
+    let caps: Vec<str> = []
+    if package.get_view("caps") is .Some(listed) && listed.is_array() {
+        for i in 0..listed.len() {
+            if listed.at_view(i) is .Some(element) && element.as_str() is .Some(cap) {
+                caps.push(if cap.starts_with(".") { cap.clone() } else { ".$cap" })
+            }
+        }
+    }
+    let powers: Vec<str> = []
+    if !caps.is_empty() {
+        powers.push("caps: [${std.text.join(caps, ", ")}]")
+    }
+    if missing_bool(package, "allow_ffi") == .Some(true) {
+        powers.push("allow_ffi: true")
+    }
+    if powers.is_empty() {
+        return "$name needs approval"
+    }
+    "$name needs ${std.text.join(powers, " and ")}"
+}

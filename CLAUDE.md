@@ -39,6 +39,8 @@ Action only downloads its prebuilt binary and runs it.
    or a command stopped at loading packages, there is no baseline: later failures are "not judged".
 4. With the new compiler, in this order: `blood pkg update`, `blood pkg fetch`,
    `blood rewrite --to NEW --from OLD --apply --allow-dirty`, `blood lint --fix`.
+   Between the rewrite and `lint --fix`: check, add missing dependency entries, `blood pkg update`, again
+   until nothing is missing, nothing could be added, or 5 rounds. Its runs are not in `commands`.
 5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed. What failed
    before and now stops at loading packages is "not judged".
    A timeout or a tool that could not run is "not judged", never a pass.
@@ -55,11 +57,18 @@ Action only downloads its prebuilt binary and runs it.
 - `blood rewrite --to` bumps the `toolchain:` pin itself, but holds it if a step was deferred or
   skipped. `--apply` needs a clean Git tree unless `--allow-dirty` is given.
 - `blood rewrite` does not run on Windows. Blood needs Clang 16+ on Linux.
+- `blood --json check --all-errors` lists `undeclared_dep` errors in `diagnostics`, one error per element.
+- `blood --json pkg info NAME` says whether a package is a workspace member and its folder, from the
+  workspace root even when it runs in a member. `package.lock` is at that root too.
+  `blood --json pkg search` prints the catalog of Blood's own packages without a network.
+- `blood pkg update` refuses entries that lack needed powers (exit 3 with `authority_required`, or 1)
+  and then changes nothing. Only `blood check` refuses dependency cycles between members.
 - Official guide: `docs/guide/upgrading.md` in `anomalyco/blood`.
 
 ## Security
 - A project's code and tests are untrusted. Every `blood` command gets a minimal environment
   with no tokens and a separate HOME.
+- The engine never adds `caps`, `allow_ffi`, `allow_callbacks`, `ffi` or a `Grant` to a project.
 - The job that runs project code has a read-only token. A separate job, which never runs
   project code, receives only the patch and report and opens the PR.
 - Treat the patch, the report and compiler output as untrusted in the publishing job: refuse

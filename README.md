@@ -25,6 +25,8 @@ the official migrations, tests the project before and after, and shows which fai
 1. **Spot.** Compares your `toolchain:` pin with the latest Blood release. If they match, it stops.
 2. **Baseline.** Runs `blood pkg fetch`, `blood check` and `blood test` on the version you use now.
 3. **Upgrade.** Runs `blood pkg update`, `blood pkg fetch`, `blood rewrite --to` and `blood lint --fix` with the new version.
+   Between the rewrite and the lint fixes, it adds the dependency entries that the new compiler finds missing to
+   `package.blood`.
 4. **Compare.** Checks and tests again, then sorts failures into new, already there, fixed and not judged. If the old
    version could not load the packages, nothing can be compared: failures are not judged, and the results say why.
 5. **PR.** Opens one pull request with the changes and what is left to do by hand.
@@ -116,7 +118,7 @@ An upgrade runs up to 9 `blood` commands, each with this limit. With a higher `t
 You need Linux on x86_64 or arm64, `git`, `curl` and Clang 16 or newer. In a Git checkout without uncommitted changes:
 
 ```sh
-blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR]
+blood-transfuse [PROJECT_DIR] [--from X.Y.Z] [--to X.Y.Z] [--out DIR] [--timeout SECONDS] [--toolchains DIR] [--no-add-deps]
 ```
 
 It upgrades a temporary copy of the committed project and never changes your checkout. It writes three files to `--out`
@@ -124,7 +126,8 @@ It upgrades a temporary copy of the committed project and never changes your che
 
 - `changes.patch`: apply it with `git apply` from the root of the repository. It is empty when nothing had to change, and
   `git apply` refuses an empty patch.
-- `report.json`: every command, and which failures are new, already there, fixed or not judged.
+- `report.json`: every command (except the extra runs that add missing dependency entries), and which failures are new,
+  already there, fixed or not judged.
 - `pr_body.md`: the same for people, as a pull request text.
 
 | Option | Default |
@@ -134,6 +137,7 @@ It upgrades a temporary copy of the committed project and never changes your che
 | `--to` | the latest stable release |
 | `--timeout` | 900 seconds for each `blood` command |
 | `--toolchains` | a temporary folder; name one to keep the downloaded compilers |
+| `--no-add-deps` | off: missing dependency entries are added |
 
 Each run first removes the results of the last one. It stops if `--out` has files with these names that it may not have
 written itself, or that Git tracks.
@@ -146,6 +150,16 @@ The project's code and tests run on your machine, without your environment varia
 
 A compiler that is already in the `--toolchains` folder is used without checking it again. The project's code runs as the
 same user and could have changed it, so don't keep that folder between projects you don't trust.
+
+### Missing dependency entries
+
+Blood 0.0.26 refuses references to packages that `package.blood` doesn't list. The step adds `Dep { name: "x" }` for a
+member of the workspace and `Dep { name: "x", source: .Blood }` for one of Blood's own packages, to `deps`, or to
+`test_deps` when only tests use the package, and leaves the rest of the file as it is. It never adds powers such as
+`caps` or `allow_ffi`, and never changes an existing entry. What needs powers, is another kind of package, or is refused
+by the compiler is undone and listed as work left to do by hand. `added_deps` in `report.json` and the pull request text
+list every added entry. When the project is one member of a workspace, only `package.blood` files in its own folder are
+edited. `--no-add-deps` turns the step off.
 
 ## Develop
 

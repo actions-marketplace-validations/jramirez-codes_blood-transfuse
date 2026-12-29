@@ -1,0 +1,382 @@
+namespace transfuse
+
+const DEPS_ROUNDS: u64 = 5
+const DEPS_MANIFEST_LIMIT: u64 = 1_048_576
+const DEPS_LOCK_LIMIT: u64 = 67_108_864
+/// The most unreadable errors that are passed on one by one.
+const DEPS_UNREAD_ITEMS: u64 = 20
+
+pub struct DepsStep {
+    pub added: Vec<AddedDep> = []
+    pub manual_work: Vec<ManualWork> = []
+}
+
+/// A package.blood in the copy.
+priv struct DepsManifest {
+    user: str
+    path: str
+    /// From the root of the repository.
+    shown: str
+    /// Its text before this step.
+    text: str
+}
+
+priv struct DepsEntry {
+    /// The place of its manifest in `DepsState.manifests`.
+    at: u64
+    package: str
+    list: DepList
+    official: bool
+}
+
+priv struct DepsState {
+    /// The root of the workspace in the copy. The project can be a member below it. `.None` when unknown.
+    root: Option<str> = .None
+    manifests: Vec<DepsManifest> = []
+    added: Vec<DepsEntry> = []
+    /// What stays missing: these are not tried again.
+    given_up: Vec<MissingDep> = []
+    manual_work: Vec<ManualWork> = []
+    /// Blood's own packages, once they were needed.
+    catalog: Option<Vec<str>> = .None
+}
+
+/// The new compiler and where it runs.
+priv struct DepsTool {
+    lab: Lab
+    program: str
+    version: str
+}
+
+priv fn deps_blood(tool: DepsTool, name: str, words: Vec<str>) -> Ran needs { Runner, std.sys.Stdio } {
+    blood(tool.lab, .Upgrade, tool.program, tool.version, name, words).ran.clone()
+}
+
+priv fn deps_check(tool: DepsTool) -> Ran needs { Runner, std.sys.Stdio } {
+    deps_blood(tool, "check (missing dependency entries)", ["--json", "check", "--all-errors"])
+}
+
+/// The root of the workspace that the compiler uses for the project, `.None` when that is unclear.
+priv fn deps_root(tool: DepsTool) -> Option<str> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let project = tool.lab.project.clone()
+    if entry_kind(std.path.join(project, "workspace.blood"))? == .Some(.File) { return .Some(project) }
+    let text = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(project, "package.blood"), DEPS_MANIFEST_LIMIT)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let .Some(name) = manifest_name(text) else { return .None }
+    if !is_package_name(name) { return .None }
+    // The compiler names the project's own folder from the root, so the rest of its path is the root.
+    let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", name.clone()])
+    let .Member(folder) = package_home(info, name) else { return .None }
+    if folder == "." { return .Some(project) }
+    let end = "/$folder"
+    if !project.ends_with(end) { return .None }
+    let root: str = project[..project.len() - end.len()].clone()
+    if root != tool.lab.copy && !root.starts_with("${tool.lab.copy}/") { return .None }
+    .Some(root)
+}
+
+/// Where the package.blood of a package in `folder` of the workspace at `root` is. Refuses links and
+/// everything outside the project.
+priv fn deps_manifest_path(root: str, project: str, folder: str) -> str needs { std.sys.Fs } fails { ManifestUnclear, EngineError } {
+    let parts: Vec<str> = if folder == "." { [] } else { folder.split("/") }
+    for part in parts {
+        if part == "" || part == "." || part == ".." {
+            fail ManifestUnclear { reason: "its package.blood is outside the project" }
+        }
+    }
+    let whole = if folder == "." { root.clone() } else { std.path.join(root, folder) }
+    if whole != project && !whole.starts_with("$project/") {
+        fail ManifestUnclear { reason: "its package.blood is outside the project" }
+    }
+    let at = root.clone()
+    if folder != "." {
+        for part in parts {
+            at = std.path.join(at, part)
+            if entry_kind(at)? != .Some(.Dir) {
+                fail ManifestUnclear { reason: "its folder is not a plain folder in the project" }
+            }
+        }
+    }
+    let path = std.path.join(at, "package.blood")
+    if entry_kind(path)? != .Some(.File) {
+        fail ManifestUnclear { reason: "its package.blood is not a plain file in the project" }
+    }
+    path
+}
+
+/// The place in `state.manifests` of the package.blood of package `user`.
+priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 needs { Runner, std.sys.Fs, std.sys.Stdio } fails { ManifestUnclear, EngineError } {
+    for i in 0..state.manifests.len() {
+        if state.manifests[i].user == user { return i }
+    }
+    let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", user.clone()])
+    let .Member(folder) = package_home(info, user) else {
+        fail ManifestUnclear { reason: "Blood does not say where in this project that package is" }
+    }
+    let .Some(root) = state.root else {
+        fail ManifestUnclear { reason: "the root of its workspace could not be found" }
+    }
+    let path = deps_manifest_path(root, tool.lab.project, folder)?
+    let text = try {
+        std.text.from_utf8_slice(std.sys.Fs.read_regular_bounded_nofollow(path, DEPS_MANIFEST_LIMIT)?.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ManifestUnclear { reason: "its package.blood could not be read: $kind" },
+        std.Malformed { .. } => fail ManifestUnclear { reason: "its package.blood is not UTF-8 text" },
+    }
+    if manifest_name(text) != .Some(user.clone()) {
+        fail ManifestUnclear { reason: "the package.blood in its folder does not clearly have that name" }
+    }
+    let shown: str = path[tool.lab.copy.len() + 1..].clone()
+    state.manifests.push(DepsManifest { user: user.clone(), path: move path, shown: move shown, text: move text })
+    state.manifests.len() - 1
+}
+
+/// Whether `package` is one of Blood's own, or else a member of this workspace.
+priv fn deps_is_official(tool: DepsTool, mut state: DepsState, package: str) -> bool needs { Runner, std.sys.Stdio } fails { ManifestUnclear } {
+    let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", package.clone()])
+    match package_home(info, package) {
+        .Member(_) => return false,
+        .Other => {},
+        .Official => {
+            if state.catalog.is_none() {
+                state.catalog = .Some(official_packages(deps_blood(tool, "pkg search", ["--json", "pkg", "search"])))
+            }
+            let known = if state.catalog is .Some(names) { names.contains(package) } else { false }
+            if known { return true }
+        },
+    }
+    fail ManifestUnclear { reason: "it is neither in this workspace nor one of Blood's own packages" }
+}
+
+/// The text of manifest `at` with those of `entries` that are for it.
+priv fn deps_render(state: DepsState, at: u64, entries: Vec<DepsEntry>) -> str fails { ManifestUnclear } {
+    let text = state.manifests[at].text.clone()
+    for entry in entries {
+        if entry.at == at { text = add_dep_entry(text, entry.list, entry.package, entry.official)? }
+    }
+    text
+}
+
+/// `old` and `more`. An entry that only moves from `test_deps` to `deps` keeps its place.
+priv fn deps_joined(old: Vec<DepsEntry>, more: Vec<DepsEntry>) -> Vec<DepsEntry> {
+    let all = old.clone()
+    for entry in more {
+        let found = false
+        for i in 0..all.len() {
+            if all[i].at == entry.at && all[i].package == entry.package {
+                all[i].list = entry.list
+                found = true
+            }
+        }
+        if !found { all.push(entry.clone()) }
+    }
+    all
+}
+
+priv fn deps_give_up(mut state: DepsState, dep: MissingDep, path: str, why: str) {
+    let list = if dep.list == .Deps { "deps" } else { "test_deps" }
+    state.manual_work.push(ManualWork {
+        path: path.clone(),
+        message: shorten(
+            "package ${dep.user} uses ${dep.package}, which its $list do not list. No entry was added: $why", MAX_OUTPUT,
+        ),
+    })
+    state.given_up.push(dep.clone())
+}
+
+priv fn deps_given_up(state: DepsState, dep: MissingDep) -> bool {
+    for known in state.given_up {
+        if known.user == dep.user && known.package == dep.package { return true }
+    }
+    false
+}
+
+/// The entries to add for `missing`. What can't be added becomes manual work.
+priv fn deps_plan(tool: DepsTool, mut state: DepsState, missing: Vec<MissingDep>) -> Vec<DepsEntry> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let wanted: Vec<DepsEntry> = []
+    for dep in missing {
+        if deps_given_up(state, dep) { continue }
+        let path = ""
+        try {
+            let at = deps_manifest(tool, mut state, dep.user)?
+            path = state.manifests[at].shown.clone()
+            let before: Option<DepsEntry> = .None
+            for entry in state.added {
+                if entry.at == at && entry.package == dep.package { before = .Some(entry.clone()) }
+            }
+            // First, because an entry the project already has is the better reason to stop.
+            let _ = deps_render(state, at, deps_joined(state.added, [
+                DepsEntry { at, package: dep.package.clone(), list: dep.list, official: false },
+            ]))?
+            let official = if before is .Some(entry) {
+                // Only an entry for tests can still be missing, for other code.
+                if entry.list == .Deps || dep.list == .TestDeps { continue }
+                entry.official
+            } else {
+                deps_is_official(tool, mut state, dep.package)?
+            }
+            let entry = DepsEntry { at, package: dep.package.clone(), list: dep.list, official }
+            let _ = deps_render(state, at, deps_joined(deps_joined(state.added, wanted), [entry.clone()]))?
+            wanted.push(move entry)
+        } catch {
+            ManifestUnclear { reason } => deps_give_up(mut state, dep, path, reason),
+            EngineError { message } => fail EngineError { message: message.clone() },
+        }
+    }
+    wanted
+}
+
+/// Writes every manifest anew: its text from before this step, and `entries`.
+priv fn deps_write(state: DepsState, entries: Vec<DepsEntry>) needs { std.sys.Fs } fails { EngineError } {
+    for at in 0..state.manifests.len() {
+        let path: view str = state.manifests[at].path
+        let text = try { deps_render(state, at, entries)? } catch {
+            ManifestUnclear { reason } => fail EngineError { message: "could not edit $path: $reason" }
+        }
+        // Nothing of the project runs meanwhile, so what was no link when it was read still isn't.
+        if entry_kind(path)? != .Some(.File) { fail EngineError { message: "$path is not a plain file any more" } }
+        try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { e => fail io_error("could not write", e) }
+    }
+}
+
+/// It is at the root of the workspace, which can be above the project.
+priv fn deps_lock_path(tool: DepsTool, state: DepsState) -> str {
+    std.path.join(state.root ?? tool.lab.project.clone(), "package.lock")
+}
+
+/// The bytes of package.lock, or `.None` without one.
+priv fn deps_read_lock(tool: DepsTool, state: DepsState) -> Option<Vec<u8>> needs { std.sys.Fs } fails { EngineError } {
+    let path = deps_lock_path(tool, state)
+    if entry_kind(path)?.is_none() { return .None }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, DEPS_LOCK_LIMIT)? } catch {
+        e => fail io_error("could not read", e)
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn deps_restore_lock(tool: DepsTool, state: DepsState, lock: Option<Vec<u8>>) needs { std.sys.Fs } fails { EngineError } {
+    let path = deps_lock_path(tool, state)
+    let kind = entry_kind(path)?
+    try {
+        if lock is .Some(bytes) {
+            if kind.is_some() && kind != .Some(.File) { fail EngineError { message: "$path is not a plain file any more" } }
+            std.sys.Fs.write(path, bytes)?
+        } else if kind.is_some() {
+            std.sys.Fs.remove(path)?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail EngineError { message: "could not restore $path: $kind" }
+        EngineError { message } => fail EngineError { message: message.clone() }
+    }
+}
+
+priv fn deps_missing_of(state: DepsState, entry: DepsEntry) -> MissingDep {
+    MissingDep { user: state.manifests[entry.at].user.clone(), package: entry.package.clone(), list: entry.list }
+}
+
+/// Adds `wanted` and lets the compiler read the result. Whatever it refuses is undone: a refused
+/// batch is tried again in halves, so only the entries at fault are lost. Returns what is missing
+/// after that, or `.None` when nothing was added or that is unknown.
+priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEntry>) -> Option<MissingDeps> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let lock = deps_read_lock(tool, state)?
+    let missing: Option<MissingDeps> = .None
+    let waiting: Vec<Vec<DepsEntry>> = [move wanted]
+    while (try waiting.pop()).ok() is .Some(batch) {
+        let entries = deps_joined(state.added, batch)
+        deps_write(state, entries)?
+        let update = deps_blood(tool, "pkg update", ["--json", "pkg", "update"])
+        let finished = update.outcome is .Exited(_)
+        let refused: Option<str> = .None
+        if update.outcome == .Exited(0) {
+            let check = deps_check(tool)
+            refused = workspace_refusal(check)
+            if refused.is_none() {
+                state.added = move entries
+                if missing_unknown(check) is .Some(why) {
+                    state.manual_work.push(ManualWork {
+                        message: "after dependency entries were added, it is unknown whether more are missing: $why",
+                    })
+                    for rest in waiting {
+                        for entry in rest { deps_give_up(mut state, deps_missing_of(state, entry), "", why) }
+                    }
+                    return .None
+                }
+                missing = .Some(missing_deps(check))
+                lock = deps_read_lock(tool, state)?
+                continue
+            }
+        } else {
+            refused = .Some(update_refusal(update))
+        }
+
+        deps_write(state, state.added)?
+        deps_restore_lock(tool, state, lock)?
+        let why = refused ?? ""
+        if batch.len() > 1 && finished {
+            let half = batch.len() / 2
+            waiting.push(batch.slice(half, batch.len()))
+            waiting.push(batch.slice(0, half))
+            continue
+        }
+        for entry in batch {
+            deps_give_up(mut state, deps_missing_of(state, entry), state.manifests[entry.at].shown.clone(), why)
+        }
+        if !finished {
+            for rest in waiting {
+                for entry in rest {
+                    deps_give_up(mut state, deps_missing_of(state, entry), state.manifests[entry.at].shown.clone(), why)
+                }
+            }
+            return .None
+        }
+    }
+    missing
+}
+
+/// Adds the entries to the project's package.blood files that the new compiler says are missing.
+priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let tool = DepsTool { lab: lab.clone(), program: program.clone(), version: version.clone() }
+    let state = DepsState {}
+    let first = deps_check(tool)
+    if missing_unknown(first) is .Some(why) {
+        return DepsStep {
+            manual_work: [ManualWork { message: "it is unknown whether dependency entries are missing, so none were added: $why" }],
+        }
+    }
+    let missing = missing_deps(first)
+    if !missing.deps.is_empty() { state.root = deps_root(tool)? }
+    for _ in 0..DEPS_ROUNDS {
+        let wanted = deps_plan(tool, mut state, missing.deps)?
+        if wanted.is_empty() { break }
+        let left = deps_apply(tool, mut state, move wanted)?
+        missing = left ?? MissingDeps { unread: missing.unread.clone() }
+        if missing.deps.is_empty() { break }
+    }
+    for dep in missing.deps {
+        if !deps_given_up(state, dep) {
+            deps_give_up(mut state, dep, "", "Blood still reports it after the last round")
+        }
+    }
+    for i in 0..missing.unread.len() {
+        if i == DEPS_UNREAD_ITEMS {
+            state.manual_work.push(ManualWork { message: "${missing.unread.len() - i} more errors about missing dependency entries could not be read" })
+            break
+        }
+        state.manual_work.push(ManualWork {
+            message: shorten("an error about a missing dependency entry could not be read: ${missing.unread[i]}", MAX_OUTPUT),
+        })
+    }
+    let step = DepsStep { manual_work: state.manual_work.clone() }
+    for entry in state.added {
+        step.added.push(AddedDep {
+            file: state.manifests[entry.at].shown.clone(),
+            package: entry.package.clone(),
+            list: entry.list,
+        })
+    }
+    step
+}

@@ -1,0 +1,337 @@
+namespace transfuse
+
+/// Why a package.blood can't be edited with certainty.
+@derive(Eq, Show)
+pub struct ManifestUnclear {
+    pub reason: str
+}
+
+/// The text of the top-level `name:` field of a package.blood.
+pub fn manifest_name(manifest: str) -> Option<str> {
+    let package = manifest_package(manifest)?
+    manifest_entry_name(manifest, package)
+}
+
+/// The package.blood `manifest` with one more entry in `list`, and every other byte as it was.
+/// `official` packages get `source: .Blood`. Entries never get anything else, such as `caps`.
+pub fn add_dep_entry(manifest: str, list: DepList, package: str, official: bool) -> str fails { ManifestUnclear } {
+    let .Some(top) = manifest_package(manifest) else {
+        fail ManifestUnclear { reason: "it is not a Package block that can be read for certain" }
+    }
+    let deps = manifest_field(manifest, top, "deps")?
+    let test_deps = manifest_field(manifest, top, "test_deps")?
+    manifest_refuse_present(manifest, top, deps, "deps", package)?
+    manifest_refuse_present(manifest, top, test_deps, "test_deps", package)?
+
+    let source = if official { ", source: .Blood" } else { "" }
+    let entry = "Dep { name: \"$package\"$source }"
+    let wanted: str = match list {
+        .Deps => "deps",
+        .TestDeps => "test_deps",
+    }
+    let found = match list {
+        .Deps => deps,
+        .TestDeps => test_deps,
+    }
+    let result = if found is .Some(at) {
+        let entries = manifest_entries(manifest, top, at, wanted)?
+        manifest_insert(manifest, entries, entry)
+    } else {
+        manifest_insert(manifest, top, "$wanted: [$entry]")
+    }
+
+    if !manifest_has_once(result, wanted, package) {
+        fail ManifestUnclear { reason: "the edited file would not read back as expected" }
+    }
+    result
+}
+
+/// One field of a block, or one entry of a list, which has no `key`.
+priv struct ManifestItem {
+    key: str
+    start: u64
+    value: u64
+    /// Just after its last byte that is not space or comment.
+    end: u64
+    comma: Option<u64>
+}
+
+/// What stands between a pair of brackets.
+priv struct ManifestContainer {
+    open: u64
+    close: u64
+    items: Vec<ManifestItem>
+}
+
+priv fn manifest_package(text: str) -> Option<ManifestContainer> {
+    let start = pin_skip_trivia(text, 0)
+    let after = manifest_word_end(text, start)
+    let word: view str = text[start..after]
+    if word != "Package" { return .None }
+    let open = pin_skip_trivia(text, after)
+    if !pin_byte_is(text, open, '{') { return .None }
+    let package = manifest_scan(text, open, true)?
+    if pin_skip_trivia(text, package.close + 1) != text.len() { return .None }
+    .Some(package)
+}
+
+priv fn manifest_word_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && pin_word_byte(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn manifest_closer(open: u8) -> u8 {
+    if open == '{' { '}' } else if open == '[' { ']' } else { ')' }
+}
+
+/// The items of the block or list that opens at `open`. `fields` items are `word: value`.
+priv fn manifest_scan(text: str, open: u64, fields: bool) -> Option<ManifestContainer> {
+    let closer = manifest_closer(text.byte(open))
+    let items: Vec<ManifestItem> = []
+    let i = pin_skip_trivia(text, open + 1)
+    while !pin_byte_is(text, i, closer) {
+        let start = i
+        let key: str = ""
+        if fields {
+            let after = manifest_word_end(text, i)
+            if after == i { return .None }
+            key = text[i..after].clone()
+            let colon = pin_skip_trivia(text, after)
+            if !pin_byte_is(text, colon, ':') { return .None }
+            i = pin_skip_trivia(text, colon + 1)
+        }
+        let value = i
+        let end = manifest_value_end(text, value)?
+        i = pin_skip_trivia(text, end)
+        let comma: Option<u64> = .None
+        if pin_byte_is(text, i, ',') {
+            comma = .Some(i)
+            i = pin_skip_trivia(text, i + 1)
+        } else if !pin_byte_is(text, i, closer) && !manifest_has_newline(text, end, i) {
+            return .None
+        }
+        items.push(ManifestItem { key, start, value, end, comma })
+    }
+    .Some(ManifestContainer { open, close: i, items })
+}
+
+priv fn manifest_has_newline(text: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if text.byte(i) == '\n' { return true }
+    }
+    false
+}
+
+/// Where the value that starts at `at` ends: just after its last token. `.None` when there is
+/// no value, a bracket or string never closes, or something follows a string or a closing bracket.
+priv fn manifest_value_end(text: str, at: u64) -> Option<u64> {
+    let closers: Vec<u8> = []
+    let i = at
+    let end = at
+    let complete = false
+    while i < text.len() {
+        let c = text.byte(i)
+        let outside = closers.is_empty()
+        if outside && (c == '\n' || c == ',' || c == '}' || c == ']' || c == ')' || pin_comment_at(text, i)) {
+            break
+        }
+        // Only inside brackets: outside them a newline or a comment has ended the value.
+        if pin_comment_at(text, i) {
+            i = pin_skip_trivia(text, i)
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if complete || c == '\'' || (outside && c == ':') { return .None }
+        if c == '"' {
+            i = pin_skip_string(text, i)?
+            complete = outside
+        } else if pin_word_byte(c) {
+            let after = manifest_word_end(text, i)
+            let word: view str = text[i..after]
+            i = after
+            if word == "r" && pin_raw_hashes(text, after) is .Some(hashes) {
+                i = pin_skip_raw(text, after, hashes)?
+                complete = outside
+            }
+        } else {
+            if c == '{' || c == '[' || c == '(' {
+                closers.push(manifest_closer(c))
+            } else if c == '}' || c == ']' || c == ')' {
+                let expected = (try closers.pop()).ok()?
+                if c != expected { return .None }
+                complete = closers.is_empty()
+            }
+            i += 1
+        }
+        end = i
+    }
+    if end == at || !closers.is_empty() { return .None }
+    .Some(end)
+}
+
+/// The text of a value that is one plain "..." string with nothing to interpret.
+priv fn manifest_plain_string(text: str, at: u64, end: u64) -> Option<str> {
+    if !pin_byte_is(text, at, '"') || pin_block_quote_at(text, at) { return .None }
+    let after = pin_skip_string(text, at)?
+    if after != end { return .None }
+    for i in at + 1..end - 1 {
+        let c = text.byte(i)
+        if c == '\\' || c == '$' || c == '\r' || c == '\n' { return .None }
+    }
+    .Some(text[at + 1..end - 1].clone())
+}
+
+/// The one plain `name:` among the fields of a block.
+priv fn manifest_entry_name(text: str, block: ManifestContainer) -> Option<str> {
+    let name: Option<str> = .None
+    for item in block.items {
+        if item.key == "name" {
+            if name.is_some() { return .None }
+            name = .Some(manifest_plain_string(text, item.value, item.end)?)
+        }
+    }
+    name
+}
+
+/// The index of the field `key` among the fields of `Package`, if it has one.
+priv fn manifest_field(text: str, block: ManifestContainer, key: str) -> Option<u64> fails { ManifestUnclear } {
+    let found: Option<u64> = .None
+    for i in 0..block.items.len() {
+        if block.items[i].key == key {
+            if found.is_some() { fail ManifestUnclear { reason: "it has two $key fields" } }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// The list that is the whole value from `at` to `end`.
+priv fn manifest_list(text: str, at: u64, end: u64) -> Option<ManifestContainer> {
+    if !pin_byte_is(text, at, '[') { return .None }
+    let list = manifest_scan(text, at, false)?
+    if list.close + 1 != end { return .None }
+    .Some(list)
+}
+
+/// The fields of a list entry written exactly as `Dep { fields }`.
+priv fn manifest_dep(text: str, at: u64, end: u64) -> Option<ManifestContainer> {
+    let after = manifest_word_end(text, at)
+    let word: view str = text[at..after]
+    if word != "Dep" { return .None }
+    let open = pin_skip_trivia(text, after)
+    if !pin_byte_is(text, open, '{') { return .None }
+    let dep = manifest_scan(text, open, true)?
+    if dep.close + 1 != end { return .None }
+    .Some(dep)
+}
+
+/// The list that is the value of field `at`, which is named `list`.
+priv fn manifest_entries(text: str, top: ManifestContainer, at: u64, list: str) -> ManifestContainer fails { ManifestUnclear } {
+    let value = top.items[at].value
+    if !pin_byte_is(text, value, '[') { fail ManifestUnclear { reason: "$list is not a list" } }
+    let .Some(entries) = manifest_list(text, value, top.items[at].end) else {
+        fail ManifestUnclear { reason: "it is not a Package block that can be read for certain" }
+    }
+    entries
+}
+
+/// Refuses a list that can't be read for certain, or that already names `package`.
+priv fn manifest_refuse_present(text: str, top: ManifestContainer, field: Option<u64>, list: str, package: str) fails { ManifestUnclear } {
+    let .Some(at) = field else { return }
+    let entries = manifest_entries(text, top, at, list)?
+    let present = false
+    for item in entries.items {
+        let .Some(dep) = manifest_dep(text, item.value, item.end) else {
+            fail ManifestUnclear { reason: "an entry in $list is not a plain Dep { ... }" }
+        }
+        let .Some(name) = manifest_entry_name(text, dep) else {
+            fail ManifestUnclear { reason: "an entry in $list has no single plain name" }
+        }
+        if name == package { present = true }
+    }
+    if present { fail ManifestUnclear { reason: "it already has an entry for $package in $list, and existing entries are not changed" } }
+}
+
+priv fn manifest_has_once(text: str, list: str, package: str) -> bool {
+    let .Some(top) = manifest_package(text) else { return false }
+    let count: u64 = 0
+    for field in top.items {
+        if field.key == list {
+            let .Some(entries) = manifest_list(text, field.value, field.end) else { return false }
+            for item in entries.items {
+                let .Some(dep) = manifest_dep(text, item.value, item.end) else { return false }
+                let .Some(name) = manifest_entry_name(text, dep) else { return false }
+                if name == package { count += 1 }
+            }
+        }
+    }
+    count == 1
+}
+
+/// `text` with `added` as the last item of `container`. Comments stay next to their entries.
+priv fn manifest_insert(text: str, container: ManifestContainer, added: str) -> str {
+    let count = container.items.len()
+    if count == 0 { return manifest_splice(text, container.open + 1, added) }
+
+    let start = container.items[count - 1].start
+    let end = container.items[count - 1].end
+    let comma = container.items[count - 1].comma
+    let after = if comma is .Some(at) { at + 1 } else { end }
+
+    let i = after
+    while pin_byte_is(text, i, ' ') || pin_byte_is(text, i, '\t') || pin_byte_is(text, i, '\r') {
+        i += 1
+    }
+    if pin_comment_at(text, i) {
+        while i < text.len() && text.byte(i) != '\n' {
+            i += 1
+        }
+    }
+
+    if !pin_byte_is(text, i, '\n') || i >= container.close {
+        let piece = if comma.is_some() { " $added," } else { ", $added" }
+        return manifest_splice(text, after, piece)
+    }
+
+    let crlf = text.byte(i - 1) == '\r'
+    let line_end = if crlf { i - 1 } else { i }
+    let eol = if crlf { "\r\n" } else { "\n" }
+    let indent = manifest_indent(text, start)
+    let tail = if comma.is_some() { "," } else { "" }
+    let result = manifest_splice(text, line_end, "$eol$indent$added$tail")
+
+    let separated = false
+    for item in container.items {
+        if item.comma.is_some() { separated = true }
+    }
+    if comma.is_none() && separated {
+        manifest_splice(result, end, ",")
+    } else {
+        result
+    }
+}
+
+priv fn manifest_splice(text: str, at: u64, piece: str) -> str {
+    let before: view str = text[..at]
+    let rest: view str = text[at..]
+    "$before$piece$rest"
+}
+
+/// The spaces and tabs that begin the line holding `at`.
+priv fn manifest_indent(text: str, at: u64) -> str {
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' {
+        start -= 1
+    }
+    let end = start
+    while pin_byte_is(text, end, ' ') || pin_byte_is(text, end, '\t') {
+        end += 1
+    }
+    text[start..end].clone()
+}
