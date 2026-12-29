@@ -53,15 +53,28 @@ pub fn measure_patch(patch: [u8]) -> PatchSize fails { EngineError } {
         let middle = names.len / 2
         size.files += 1
         at += first.len + 1
-        while is_header(line_at(patch, at)) { at += line_at(patch, at).len + 1 }
+        // Git skips an entry without any of these lines, and reads on in what follows.
+        if !is_header(line_at(patch, at)) { fail foreign_line(patch, at) }
+        let indexes: u64 = 0
+        let is_new = false
+        let is_deleted = false
+        while is_header(line_at(patch, at)) {
+            let header = line_at(patch, at)
+            if has_start(header, "index ") { indexes += 1 }
+            if has_start(header, "new file mode ") { is_new = true }
+            if has_start(header, "deleted file mode ") { is_deleted = true }
+            at += header.len + 1
+        }
 
         let line = line_at(patch, at)
+        let has_content = has_start(line, "--- ") || is_text(line, "GIT binary patch")
+        if has_content && indexes != 1 { fail foreign_line(patch, at) }
         if has_start(line, "--- ") {
-            if !names_file(line["--- ".len()..], names[0..middle]) { fail foreign_line(patch, at) }
+            if !names_file(line["--- ".len()..], names[0..middle], is_new) { fail foreign_line(patch, at) }
             at += line.len + 1
             let line = line_at(patch, at)
             if !has_start(line, "+++ ") { fail foreign_line(patch, at) }
-            if !names_file(line["+++ ".len()..], names[middle + 1..]) { fail foreign_line(patch, at) }
+            if !names_file(line["+++ ".len()..], names[middle + 1..], is_deleted) { fail foreign_line(patch, at) }
             at = hunk_end(patch, at + line.len + 1)?
             while has_start(line_at(patch, at), "@@ ") { at = hunk_end(patch, at)? }
         } else if is_text(line, "GIT binary patch") {
@@ -137,9 +150,10 @@ priv fn same_names(names: [u8]) -> bool {
     !escaped
 }
 
-/// Whether the rest of a `---` or `+++` line is `name`, or says that there is no such file.
-priv fn names_file(rest: [u8], name: [u8]) -> bool {
-    if is_text(rest, "/dev/null") { return true }
+/// Whether the rest of a `---` or `+++` line is `name`, or says that there is no such file, which only
+/// counts with `may_miss`: else Git reads the project's own file dev/null.
+priv fn names_file(rest: [u8], name: [u8], may_miss: bool) -> bool {
+    if is_text(rest, "/dev/null") { return may_miss }
     // Git ends a name with a space in it with a tab.
     let len = if rest.len > 0 && rest[rest.len - 1] == '\t' { rest.len - 1 } else { rest.len }
     if len != name.len { return false }

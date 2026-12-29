@@ -54,10 +54,10 @@ test "patch size: one name for each entry" {
     let hunk = "@@ -1 +1 @@\n-a\n+b\n"
     // Names that only look different or odd are fine.
     for name in ["x", "x y", "x b/x", "d/ż", " "] {
-        assert size_error("diff --git a/$name b/$name\n--- a/$name\t\n+++ b/$name\n$hunk") == ""
+        assert size_error("diff --git a/$name b/$name\nindex 1..2\n--- a/$name\t\n+++ b/$name\n$hunk") == ""
     }
     for name in ["x\\ny", "q\\\"", "\\\\", "\\303\\274"] {
-        assert size_error("diff --git \"a/$name\" \"b/$name\"\n--- \"a/$name\"\n+++ \"b/$name\"\n$hunk") == ""
+        assert size_error("diff --git \"a/$name\" \"b/$name\"\nindex 1..2\n--- \"a/$name\"\n+++ \"b/$name\"\n$hunk") == ""
     }
     for names in [
         "a/big b/c0", "a/x b/y", "a/x  b/x", "a/x\tb/x", "x x", "b/x a/x", "a/ b/", "a/x \"b/x\"", "\"a/x\" b/x", "\"a/x\" \"b/y\"", "\"a/x \"b/x",
@@ -65,10 +65,10 @@ test "patch size: one name for each entry" {
     ] {
         assert foreign("diff --git $names\nold mode 100644\nnew mode 100755\n", 1)
     }
-    assert foreign("diff --git a/x b/x\n--- a/big\n+++ b/x\n$hunk", 2)
-    assert foreign("diff --git a/x b/x\n--- \"a/x\"\n+++ b/x\n$hunk", 2)
-    assert foreign("diff --git a/x b/x\n--- a/x\n+++ b/y\n$hunk", 3)
-    assert foreign("diff --git a/x b/x\n--- a/x\n+++ a/x\n$hunk", 3)
+    assert foreign("diff --git a/x b/x\nindex 1..2\n--- a/big\n+++ b/x\n$hunk", 3)
+    assert foreign("diff --git a/x b/x\nindex 1..2\n--- \"a/x\"\n+++ b/x\n$hunk", 3)
+    assert foreign("diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/y\n$hunk", 4)
+    assert foreign("diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ a/x\n$hunk", 4)
 }
 
 test "patch size: nothing between and around the entries" {
@@ -85,26 +85,54 @@ test "patch size: nothing between and around the entries" {
     // A file without its first line, as Git takes too.
     assert foreign("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", 1)
     assert foreign("$SIZE_TEXT--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n", 8)
-    assert foreign("${start}--- a/x\n", 3)
-    assert foreign("${start}--- a/x\n+++ b/x\n", 4)
+    assert foreign("${start}index 1..2\n--- a/x\n", 4)
+    assert foreign("${start}index 1..2\n--- a/x\n+++ b/x\n", 5)
     assert foreign("${size_binary(SIZE_NONE)}${SIZE_TEXT}", 7)
 }
 
+test "patch size: the lines before the content" {
+    let start = "diff --git a/x b/x\n"
+    let hunk = "@@ -1 +1 @@\n-a\n+b\n"
+    // Git skips the first line, and reads the entry that looks like binary data.
+    assert foreign("${start}GIT binary patch\nliteral 0\n$SIZE_TEXT\n$SIZE_NONE", 2)
+    assert foreign(start, 2)
+    assert foreign("$start$SIZE_TEXT", 2)
+    // Exactly one line with the ids.
+    for head in ["new file mode 100644\n", "index 1..2\nindex 1..2\n"] {
+        let line = head.split("\n").len() + 1
+        assert foreign("$start${head}GIT binary patch\n$SIZE_NONE$SIZE_NONE", line)
+        assert foreign("$start$head--- a/x\n+++ b/x\n$hunk", line)
+    }
+    // Without the mode line, Git reads the project's own file dev/null.
+    for mode in ["", "old mode 100644\nnew mode 100755\n"] {
+        let line = mode.split("\n").len() + 2
+        assert foreign("$start${mode}index 1..2\n--- /dev/null\n+++ b/x\n$hunk", line)
+        assert foreign("$start${mode}index 1..2\n--- a/x\n+++ /dev/null\n$hunk", line + 1)
+    }
+    assert foreign("${start}deleted file mode 100644\nindex 1..2\n--- /dev/null\n+++ b/x\n$hunk", 4)
+    assert foreign("${start}new file mode 100644\nindex 1..2\n--- a/x\n+++ /dev/null\n$hunk", 5)
+    for fine in [
+        "new file mode 100644\nindex 0..2\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+b\n",
+        "deleted file mode 100644\nindex 1..0\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n",
+        "new file mode 100644\nindex 0..2\n", "deleted file mode 100644\nindex 2..0\n", "old mode 100644\nnew mode 100755\n",
+    ] { assert size_error("$start$fine") == "" }
+}
+
 test "patch size: a hunk ends where its counts say" {
-    let start = "diff --git a/x b/x\n--- a/x\n+++ b/x\n"
+    let start = "diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/x\n"
     for hunk in [
         "@@ -1,2 +1,2 @@ fn x\n--- a/y\n-diff --git a/y b/y\n+++ b/y\n+x\n", "@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n",
         "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n", "@@ -1,2 +1 @@\n a\n-b\n@@ -9 +8 @@\n-c\n+d\n",
         "@@ -1 +1 @@\n-a\n+b",
     ] { assert size_error("$start$hunk") == "" }
     // Too few lines, too many, a wrong one, and counts that can't be read.
-    assert foreign("$start@@ -1,2 +1 @@\n-a\n+b\n", 7)
-    assert foreign("$start@@ -1,2 +1 @@\n-a\n+b\ndiff --git a/big b/big\n", 7)
-    assert foreign("$start@@ -1 +1 @@\n-a\n+b\n+c\n", 7)
-    assert foreign("$start@@ -1 +1 @@\n-a\n-b\n", 6)
-    assert foreign("$start@@ -1 +1 @@\n\n", 5)
+    assert foreign("$start@@ -1,2 +1 @@\n-a\n+b\n", 8)
+    assert foreign("$start@@ -1,2 +1 @@\n-a\n+b\ndiff --git a/big b/big\n", 8)
+    assert foreign("$start@@ -1 +1 @@\n-a\n+b\n+c\n", 8)
+    assert foreign("$start@@ -1 +1 @@\n-a\n-b\n", 7)
+    assert foreign("$start@@ -1 +1 @@\n\n", 6)
     for bad in ["-0,0 +0,0 @@", "-1 +1", "-1 1 @@", "-+1 +1 @@", "-1,+1 +1 @@", "-1,1,1 +1 @@", "-1 +1x @@", "-1,9999999999999999 +1 @@"] {
-        assert foreign("$start@@ $bad\n-a\n+b\n", 4)
+        assert foreign("$start@@ $bad\n-a\n+b\n", 5)
     }
 }
 
