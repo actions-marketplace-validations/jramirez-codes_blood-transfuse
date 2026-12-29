@@ -1,0 +1,246 @@
+namespace transfuse
+
+const PASSES: str = "tests '\"Complete\"'"
+
+priv fn commit_all(b: Bench) needs { Runner } {
+    let _ = bench_git(b.repo, ["add", "--all"])
+    let _ = bench_git(b.repo, ["commit", "--quiet", "-m", "more"])
+}
+
+priv fn apply_patch(b: Bench) needs { Runner } {
+    let _ = bench_git(b.repo, ["apply", std.path.join(b.options.out, "changes.patch")])
+}
+
+test "copy: what the old tests do to their repository doesn't reach the patch" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.9", "test", r#"pwd > "$here/pwd"
+echo sneaky > app.blood
+git add --all
+git -c user.name=t -c user.email=t@example.com commit --quiet -m sneaky
+echo '* -text -diff' > .git/info_attributes
+mkdir -p .git/info; echo made_by_lint > .git/info/exclude
+git config --global core.excludesFile "$HOME/ignore"; echo made_by_lint > "$HOME/ignore"
+"#.concat(PASSES))?
+        on(b, "0.0.10", "lint", r#"pwd > "$here/pwd"
+[ -s app.blood ] && grep -q sneaky app.blood && exit 2
+echo x > made_by_lint
+mkdir -p .git/info; echo made_by_lint > .git/info/exclude
+git add --all; git -c user.name=t -c user.email=t@example.com commit --quiet -m moved
+"#)?
+        assert run_upgrade(b.options)?.status == .Clean
+        let patch = result(b, "changes.patch")?
+        assert patch.contains("b/made_by_lint") && !patch.contains("sneaky")
+        apply_patch(b)
+        // A process the old tests left behind only knows the old folder.
+        assert std.sys.Fs.read_text("${b.dir}/toolchains/0.0.9/pwd")? != std.sys.Fs.read_text("${b.dir}/toolchains/0.0.10/pwd")?
+    }
+}
+
+test "copy: leftovers don't stop the run or stay behind" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let mess = "mkdir -p locked/in; echo x > locked/in/f; chmod 500 locked/in locked; touch .git/index.lock; "
+        on(b, "0.0.9", "test", mess.concat(PASSES))?
+        on(b, "0.0.10", "test", mess.concat(PASSES))?
+        on(b, "0.0.10", "lint", "touch .git/index.lock")?
+        let tmp = std.path.join(t.path(), "tmp")
+        std.sys.Fs.make_dir_all(tmp)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("TMPDIR", tmp)?) } {
+            assert run_upgrade(b.options)?.status == .Clean
+        }
+        assert std.sys.Fs.list(tmp)?.len() == 0
+    }
+}
+
+test "copy: a manifest that is gone after the upgrade is reported" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        for script in ["rm package.blood", "printf '\\377' > package.blood"] {
+            on(b, "0.0.10", "lint", script)?
+            let report = run_upgrade(b.options)?
+            assert report.pin_held && report.status == .NeedsWork
+            assert report.commands.len() == 7
+            assert report.manual_work.len() == 1
+            assert report.manual_work[0].message.starts_with("the pin could not be read after the upgrade: ")
+        }
+    }
+}
+
+test "copy: the user's Git settings don't break it, and their index stays as it is" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let home = std.path.join(t.path(), "home")
+        put(std.path.join(home, ".gitconfig"), "[clone]\n\tdefaultRemoteName = up\n", 420)?
+        // Same text, new time: plain `git status` would refresh the index.
+        let app = std.path.join(b.repo, "app.blood")
+        std.sys.Fs.set_times(app, .At(std.time.Timestamp { ns: 1 }), .At(std.time.Timestamp { ns: 1 }))?
+        let index = std.path.join(b.repo, ".git/index")
+        let before = std.sys.Fs.read(index)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("HOME", home)?) } {
+            assert run_upgrade(b.options)?.status == .Clean
+        }
+        assert std.sys.Fs.read(index)? == before
+    }
+}
+
+test "copy: odd names outside the project are reported as they are" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "app", PACKAGE)?
+        on(b, "0.0.10", "lint", "echo x > '../café \"1\"'")?
+        let report = run_upgrade(b.options)?
+        assert report.manual_work.len() == 1
+        assert report.manual_work[0].path == "café \"1\""
+    }
+}
+
+test "copy: a patch with a deletion and a new mode" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "lint", "rm app.blood; chmod +x .gitignore")?
+        assert run_upgrade(b.options)?.status == .Clean
+        apply_patch(b)
+        assert !std.sys.Fs.exists(std.path.join(b.repo, "app.blood"))?
+        assert std.sys.Fs.stat(std.path.join(b.repo, ".gitignore"))?.mode & 73 != 0
+    }
+}
+
+test "engine: refuses a changed tracked file" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        put(std.path.join(b.repo, "app.blood"), "namespace app\n// mine\n", 420)?
+        assert refusal(b).contains(" M app.blood")
+        assert calls(b, "0.0.9") == ""
+    }
+}
+
+test "engine: workspace.blood has the pin before package.blood" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", "Package { name: \"app\", toolchain: \"0.0.1\" }\n")?
+        put(std.path.join(b.repo, "workspace.blood"), "Workspace {\n    toolchain: \"0.0.9\"\n}\n", 420)?
+        commit_all(b)
+        let report = run_upgrade(b.options)?
+        assert report.from == "0.0.9" && report.status == .Clean
+        assert result(b, "changes.patch")?.contains("b/workspace.blood")
+
+        put(std.path.join(b.repo, "workspace.blood"), "Workspace {}\n", 420)?
+        put(std.path.join(b.repo, "package.blood"), PACKAGE, 420)?
+        commit_all(b)
+        assert run_upgrade(b.options)?.from == "0.0.9"
+    }
+}
+
+test "engine: lint that failed isn't taken for warnings" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "lint", r#"echo '{"stage":"load","ok":false,"diagnostics":["[load] rejected"]}'; exit 1"#)?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork && !report.commands[4].ok
+        assert result(b, "pr_body.md")?.contains("### Upgrade steps that failed")
+
+        on(b, "0.0.10", "lint", r#"echo '{"schema_version":1,"count":1,"errors":0,"warnings":1,"advice":0,"findings":[{"rule":"r","fixable":false}]}'; exit 1"#)?
+        assert run_upgrade(b.options)?.status == .Clean
+    }
+}
+
+test "engine: finished runs exit with 0" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, Runner.Live } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let args: Vec<str> = [
+            b.options.project.clone(), "--to", "0.0.10", "--out", b.options.out.clone(), "--toolchains", "${b.dir}/toolchains",
+        ]
+        assert run_cli(args) == 0
+        assert result(b, "report.json")?.contains("\"status\": \"clean\"")
+        on(b, "0.0.10", "check", "exit 1")?
+        assert run_cli(args) == 0
+        assert result(b, "report.json")?.contains("\"status\": \"needs_work\"")
+    }
+}
+
+test "out: never replaces a file that may be the user's" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("out")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        b.options.out = std.path.join(b.repo, "docs")
+        for name in OUT_FILES {
+            let path = std.path.join(b.options.out, name)
+            put(path, "{\"schema_version\":1}", 420)?
+            assert refusal(b).contains("docs/$name is in the way")
+            assert std.sys.Fs.read_text(path)? == "{\"schema_version\":1}"
+            std.sys.Fs.remove(path)?
+        }
+        assert calls(b, "0.0.9") == ""
+
+        // Results that were committed are files of the project.
+        assert run_upgrade(b.options)?.status == .Clean
+        commit_all(b)
+        assert refusal(b).contains("Git tracks results of an earlier run")
+        assert result(b, "report.json")?.contains("\"status\": \"clean\"")
+    }
+}
+
+test "out: a run that fails leaves no old results" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("out")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let _ = run_upgrade(b.options)?
+        assert std.sys.Fs.list(b.options.out)?.len() == 3
+        put(std.path.join(b.repo, "new"), "x", 420)?
+        assert refusal(b).contains("uncommitted changes")
+        assert std.sys.Fs.list(b.options.out)?.len() == 0
+
+        std.sys.Fs.remove(std.path.join(b.repo, "new"))?
+        let _ = run_upgrade(b.options)?
+        b.options.project = b.dir.clone()
+        assert refusal(b).contains("not a git repository")
+        assert std.sys.Fs.list(b.options.out)?.len() == 0
+    }
+}
+
+test "out: links to the repository work, links inside it are refused" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("out")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let link = std.path.join(t.path(), "link")
+        std.sys.Fs.symlink(b.repo, link)?
+        for folder in ["results/new", ""] {
+            b.options.out = std.path.join(link, folder)
+            assert run_upgrade(b.options)?.status == .Clean
+            assert run_upgrade(b.options)?.status == .Clean
+            clear_out(b.options.out)?
+        }
+
+        let victim = std.path.join(t.path(), "victim")
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.Fs.symlink(victim, std.path.join(b.repo, ".blood-transfuse"))?
+        commit_all(b)
+        b.options.out = std.path.join(b.repo, ".blood-transfuse")
+        assert refusal(b).contains("is a link inside the repository")
+        b.options.out = std.path.join(link, ".blood-transfuse/deeper")
+        assert refusal(b).contains("is a link inside the repository")
+        assert std.sys.Fs.list(victim)?.len() == 0
+    }
+}

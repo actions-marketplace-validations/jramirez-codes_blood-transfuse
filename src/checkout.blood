@@ -2,9 +2,6 @@ namespace transfuse
 
 const GIT_TIMEOUT_S: u64 = 600
 
-/// The files a run writes to its `--out` folder.
-const OUT_FILES: [str; 3] = ["changes.patch", "report.json", "pr_body.md"]
-
 /// The user's Git checkout. It is only ever read.
 pub struct Checkout {
     pub root: str
@@ -28,7 +25,8 @@ priv fn git_problem(ran: Ran) -> str {
 
 /// Runs Git and returns the exact bytes it printed. Without `env` it's the user's own Git setup.
 priv fn git(cwd: str, env: Option<Vec<str>>, words: Vec<str>) -> Vec<u8> needs { Runner } fails { EngineError } {
-    let argv: Vec<str> = ["git"]
+    // Else `git status` may rewrite the index of the user's checkout.
+    let argv: Vec<str> = ["git", "--no-optional-locks"]
     argv.append_cloned(words)
     let ran = Runner.run(Request { argv: move argv, cwd: cwd.clone(), env: env.clone(), timeout_s: GIT_TIMEOUT_S })
     if ran.outcome != .Exited(0) {
@@ -51,50 +49,44 @@ pub fn find_checkout(project: str) -> Checkout needs { Runner } fails { EngineEr
     Checkout { root: move root, prefix: prefix[..end].clone() }
 }
 
-/// Git pathspecs that leave out this program's own output files, when `out` is in the repository.
-pub fn without_output(root: str, out: str) -> Vec<str> {
-    let specs: Vec<str> = []
-    for name in OUT_FILES {
-        let path = std.path.join(out, name)
-        if path.starts_with("$root/") {
-            let inside = std.path.relative(root, path)
-            specs.push(":(top,exclude,literal)$inside")
-        }
-    }
-    specs
-}
-
 /// Refuses uncommitted changes: they would silently be missing from the upgrade.
-pub fn refuse_dirty(checkout: Checkout, out: str) needs { Runner } fails { EngineError } {
-    let words: Vec<str> = ["status", "--porcelain", "--untracked-files=all", "--", ":/"]
-    words.append_move(without_output(checkout.root, out))
-    let status = std.text.from_utf8_lossy(git(checkout.root, .None, words)?)
+pub fn refuse_dirty(checkout: Checkout) needs { Runner } fails { EngineError } {
+    let status = std.text.from_utf8_lossy(git(checkout.root, .None, ["status", "--porcelain", "--untracked-files=all", "--", ":/"])?)
     if status.trim() == "" { return }
     fail EngineError {
         message: "${checkout.root} has uncommitted changes. Commit or stash them first:\n${shorten(status, 1000)}",
     }
 }
 
-/// Git in the copy never runs hooks or helpers that the project's code may have set up there.
-priv fn copy_git(copy: str, env: Vec<str>, words: Vec<str>) -> Vec<u8> needs { Runner } fails { EngineError } {
-    let safe: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-    safe.append_cloned(words)
-    git(copy, .Some(env.clone()), safe)?
+/// The commit to upgrade, in a repository of its own that no `blood` command runs in. What the
+/// project's code does to the Git data of its copy can't change what the patch is compared with.
+pub struct Base {
+    dir: str
+    commit: str
+    env: Vec<str>
 }
 
-/// Copies the current commit to the new folder `copy`, without a way back to the user's checkout.
-pub fn copy_commit(checkout: Checkout, copy: str, env: Vec<str>) needs { Runner } fails { EngineError } {
-    let _ = git(checkout.root, .None, [
-        "clone", "--quiet", "--no-local", "--no-checkout", "--no-tags", "--depth=1", "--", checkout.root.clone(), copy.clone(),
+/// Clones only the current commit, without its files.
+priv fn clone_commit(from: str, to: str, env: Option<Vec<str>>) needs { Runner } fails { EngineError } {
+    let _ = git(from, env, [
+        "clone", "--quiet", "--template=", "--no-local", "--no-checkout", "--no-tags", "--origin", "origin", "--depth=1",
+        "--", from.clone(), to.clone(),
     ])?
-    let _ = copy_git(copy, env, ["remote", "remove", "origin"])?
-    restore_copy(copy, env)?
 }
 
-/// Puts the copy back to the commit: no changes, no new files, no ignored files.
-pub fn restore_copy(copy: str, env: Vec<str>) needs { Runner } fails { EngineError } {
-    let _ = copy_git(copy, env, ["reset", "--quiet", "--hard", "HEAD"])?
-    let _ = copy_git(copy, env, ["clean", "--quiet", "-ffdx"])?
+/// Copies the current commit to the new folder `dir`. `env` is for Git on this copy and later ones.
+pub fn take_base(checkout: Checkout, dir: str, move env: Vec<str>) -> Base needs { Runner } fails { EngineError } {
+    clone_commit(checkout.root, dir, .None)?
+    let commit = std.text.from_utf8_lossy(git(dir, .Some(env.clone()), ["rev-parse", "--verify", "HEAD^{commit}"])?)
+    Base { dir: dir.clone(), commit: commit.trim().clone(), env: move env }
+}
+
+/// Writes the files of the commit to the new folder `copy`, a repository without remotes.
+pub fn copy_base(base: Base, copy: str) needs { Runner } fails { EngineError } {
+    let env: Option<Vec<str>> = .Some(base.env.clone())
+    clone_commit(base.dir, copy, env)?
+    let _ = git(copy, env, ["remote", "remove", "origin"])?
+    let _ = git(copy, env, ["reset", "--quiet", "--hard", base.commit.clone()])?
 }
 
 pub struct Changes {
@@ -104,23 +96,27 @@ pub struct Changes {
     pub outside: Vec<str>
 }
 
-/// The project's changes since the commit.
-pub fn read_changes(checkout: Checkout, copy: str, env: Vec<str>, out: str) -> Changes needs { Runner } fails { EngineError } {
-    let _ = copy_git(copy, env, ["add", "--all", "--", ":/"])?
-    let prefix = checkout.prefix
-    let words: Vec<str> = [
+/// What differs between the commit and the files in `copy`. `prefix` is the project's folder.
+pub fn read_changes(base: Base, copy: str, prefix: str) -> Changes needs { Runner } fails { EngineError } {
+    // Git's own data in `copy` isn't used at all.
+    let env = base.env.clone()
+    env.push("GIT_DIR=${std.path.join(base.dir, ".git")}")
+    env.push("GIT_WORK_TREE=$copy")
+    let env: Option<Vec<str>> = .Some(move env)
+    let _ = git(copy, env, ["read-tree", base.commit.clone()])?
+    let _ = git(copy, env, ["add", "--all", "--", ":/"])?
+    let patch = git(copy, env, [
         "diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-        "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--",
-    ]
-    words.push(if prefix == "" { ":/" } else { ":(top,literal)$prefix" })
-    words.append_move(without_output(checkout.root, out))
-    let patch = copy_git(copy, env, words)?
+        "--src-prefix=a/", "--dst-prefix=b/", base.commit.clone(), "--",
+        if prefix == "" { ":/" } else { ":(top,literal)$prefix" },
+    ])?
     let outside: Vec<str> = []
     if prefix != "" {
-        let names = copy_git(copy, env, [
-            "diff", "--cached", "--name-only", "--no-renames", "HEAD", "--", ":/", ":(top,exclude,literal)$prefix",
+        let names = git(copy, env, [
+            "diff", "--cached", "--name-only", "-z", "--no-renames", base.commit.clone(), "--", ":/",
+            ":(top,exclude,literal)$prefix",
         ])?
-        for name in std.text.from_utf8_lossy(names).lines() {
+        for name in std.text.from_utf8_lossy(names).split("\0") {
             if name != "" { outside.push("$name") }
         }
     }
