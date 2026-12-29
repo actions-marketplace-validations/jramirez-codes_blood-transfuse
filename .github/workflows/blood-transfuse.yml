@@ -14,8 +14,8 @@ concurrency:
 jobs:
   upgrade:
     runs-on: ubuntu-24.04
-    # Up to 7 blood commands of 15 minutes each, the downloads and the build
-    timeout-minutes: 150
+    # Fits the build and all blood commands of an upgrade at 15 minutes each
+    timeout-minutes: 170
     permissions:
       contents: read
     steps:

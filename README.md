@@ -83,8 +83,8 @@ Raise it yourself after each upgrade. A pin in `package.blood` or `workspace.blo
 | `results` | publish | none, it is required |
 | `token` | publish | the workflow's own token |
 
-A run has up to 7 `blood` commands. With a higher `timeout`, also raise the `upgrade` job's `timeout-minutes`: a job that
-GitHub stops leaves no report.
+An upgrade runs up to 9 `blood` commands, each with this limit. With a higher `timeout`, also raise the `upgrade` job's
+`timeout-minutes`: a job that GitHub stops leaves no report.
 
 ### Limits
 
