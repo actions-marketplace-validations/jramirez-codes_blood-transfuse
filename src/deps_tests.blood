@@ -1,9 +1,11 @@
 namespace transfuse
 
+/// Like the real one, it works from the root of the workspace, also when it runs in a member.
 /// Each line of `needs.sh` is `USER FOLDER PACKAGE LIST [AFTER]`: the check misses PACKAGE until LIST has
 /// it (`always`: even then), but only once the same file has AFTER. `cycle.sh` is `FOLDER PACKAGE`: with
 /// that entry the workspace is refused.
 const DEPS_CHECK: str = r#"
+while [ ! -f workspace.blood ] && [ "$PWD" != / ]; do cd ..; done
 found=
 while read -r folder package; do
   grep -q "deps:.*\"$package\"" $folder/package.blood || continue
@@ -12,13 +14,15 @@ while read -r folder package; do
 done < "$here/cycle.sh"
 while read -r user folder package list after; do
   [ -z "$after" ] || grep -q "deps:.*\"$after\"" $folder/package.blood || continue
-  lists='`deps`'
+  told='does not list in `deps`: add'
   case $list in
-  deps) grep -q "^ *deps:.*\"$package\"" $folder/package.blood && continue ;;
-  test_deps) grep -q "deps:.*\"$package\"" $folder/package.blood && continue; lists='`deps` or `test_deps`' ;;
+  deps)
+    grep -q "^ *deps:.*\"$package\"" $folder/package.blood && continue
+    grep -q "^ *test_deps:.*\"$package\"" $folder/package.blood && told='lists only in `test_deps`: move' ;;
+  test_deps) grep -q "deps:.*\"$package\"" $folder/package.blood && continue; told='does not list in `deps` or `test_deps`: add' ;;
   esac
   [ -z "$found" ] || found="$found,"
-  found="$found\"[check] rejected undeclared_dep: \`$package.x\` belongs to package \`$package\`, which package \`$user\`'s \`package.blood\` does not list in $lists: add \`Dep { name: \\\"$package\\\" }\` ($user.y) at $folder/y.blood:1:1 (expr 1)\\n --> $folder/y.blood:1:1\""
+  found="$found\"[check] rejected undeclared_dep: \`$package.x\` belongs to package \`$package\`, which package \`$user\`'s \`package.blood\` $told \`Dep { name: \\\"$package\\\" }\` ($user.y) at $folder/y.blood:1:1 (expr 1)\\n --> $folder/y.blood:1:1\""
 done < "$here/needs.sh"
 [ "$1" = --json ] && printf '%s\n' '{"stage":"check","ok":false,"diagnostics":['"$found"']}'
 [ -z "$found" ]
@@ -26,6 +30,7 @@ done < "$here/needs.sh"
 
 /// `homes.sh` has `PACKAGE FOLDER` for each member. Entries for `bls` ask for a power.
 const DEPS_PKG: str = r#"
+while [ ! -f workspace.blood ] && [ "$PWD" != / ]; do cd ..; done
 json=
 [ "$1" = --json ] && json=1 && shift
 case $2 in
@@ -214,7 +219,7 @@ test "deps: an entry that asks for a power is undone, the others stay" {
         let patch = result(b, "changes.patch")?
         assert !patch.contains("bls") && !patch.contains("allow_ffi")
         apply_patch(b)
-        assert deps_file(b, "package.lock")?.contains("late")
+        assert deps_file(b, "package.lock")?.contains("\"late\"")
     }
 }
 
@@ -262,7 +267,7 @@ test "deps: nothing is written outside the project or through a link" {
         commit_all(b)
         let report = run_upgrade(b.options)?
         assert report.added_deps.len() == 0 && report.manual_work.len() == 3
-        assert report.manual_work[0].message.contains("not inside the project")
+        assert report.manual_work[0].message.contains("outside the project")
         assert report.manual_work[1].message.contains("not a plain folder")
         assert report.manual_work[2].message.contains("not a plain file")
         assert std.sys.Fs.read_text(std.path.join(t.path(), "far/package.blood"))? == outside.replace("sneaky", "linked")
@@ -283,5 +288,93 @@ test "deps: an update that times out is undone and ends the step" {
         assert report.manual_work[0].message.contains("timed out")
         assert calls(b, "0.0.10").split("--json pkg update").len() == 2
         assert !result(b, "changes.patch")?.contains("exec")
+    }
+}
+
+/// Makes the member `a` of a workspace in `tools` the project. Lint keeps a copy of package.lock.
+priv fn deps_member_bench(dir: str, needs_lines: str) -> Bench needs { Runner, std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let b = deps_bench(dir, "tools", needs_lines)?
+    b.options.project = std.path.join(b.options.project, "a")
+    b.options.from = parse_version("0.0.9")
+    on(b, "0.0.10", "lint", "cp ../package.lock \"$$here/lock\"")?
+    b
+}
+
+test "deps: a member as the project gets its entries, other members don't" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_member_bench(t.path(), "a a exec deps\na a toml test_deps\nb b exec deps\n")?
+        let report = run_upgrade(b.options)?
+        assert deps_shown(report) == "tools/a/package.blood:exec:DepList.Deps tools/a/package.blood:toml:DepList.TestDeps"
+        // The other one is about package.lock, which is above the project too.
+        assert report.manual_work.len() == 2
+        assert report.manual_work[0].message.contains("package b uses exec,") && report.manual_work[0].message.contains("outside the project")
+        assert report.manual_work[1].path == "tools/package.lock"
+        let patch = result(b, "changes.patch")?
+        assert patch.contains("+++ b/tools/a/package.blood") && !patch.contains("tools/b/")
+    }
+}
+
+test "deps: undoing an entry of a member restores package.lock at the workspace root" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_member_bench(t.path(), "a a exec deps\na a late deps\n")?
+        on(b, "0.0.10", "cycle", "a late\n")?
+        let report = run_upgrade(b.options)?
+        assert deps_shown(report) == "tools/a/package.blood:exec:DepList.Deps"
+        assert report.manual_work[0].message.contains("dependency cycle involving late")
+        let lock = std.sys.Fs.read_text("${b.dir}/toolchains/0.0.10/lock")?
+        assert lock.contains("\"exec\"") && !lock.contains("\"late\"")
+    }
+}
+
+test "deps: an entry for tests that the project already had stays where it is" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_bench(t.path(), "", "b b exec deps\n")?
+        put(std.path.join(b.repo, "b/package.blood"), "Package {\n    name: \"b\"\n    test_deps: [Dep { name: \"exec\" }]\n}\n", 420)?
+        commit_all(b)
+        let report = run_upgrade(b.options)?
+        assert report.added_deps.len() == 0 && report.manual_work.len() == 1
+        assert report.manual_work[0].path == "b/package.blood"
+        assert report.manual_work[0].message.contains("it already has an entry for exec in test_deps")
+        assert !result(b, "changes.patch")?.contains("b/package.blood")
+    }
+}
+
+test "deps: a check that says nothing readable is reported, not taken for nothing missing" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_bench(t.path(), "", "a a exec deps\n")?
+        b.options.timeout_s = 2
+        let refused = "echo '{\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"bad lock\"}'; exit 1"
+        for (script, why) in [
+            ("sleep 30", "blood check timed out"),
+            ("echo broken; exit 1", "blood check gave no readable result and exit code 1"),
+            (refused, "blood check refused to read the workspace: bad lock"),
+        ] {
+            on(b, "0.0.10", "check", "[ \"$$1\" = --json ] || exit 0\n$script")?
+            let report = run_upgrade(b.options)?
+            assert report.status == .NeedsWork && report.added_deps.len() == 0 && report.manual_work.len() == 1
+            assert report.manual_work[0].message == "it is unknown whether dependency entries are missing, so none were added: $why"
+        }
+    }
+}
+
+test "deps: a later check that times out is reported, and what was added stays" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_bench(t.path(), "", "a a exec deps\n")?
+        b.options.timeout_s = 2
+        on(b, "0.0.10", "check", "[ \"$$1\" = --json ] && grep -q exec a/package.blood && sleep 30\n".concat(DEPS_CHECK))?
+        let report = run_upgrade(b.options)?
+        assert report.status == .NeedsWork && deps_shown(report) == "a/package.blood:exec:DepList.Deps"
+        assert report.manual_work.len() == 1
+        assert report.manual_work[0].message == "after dependency entries were added, it is unknown whether more are missing: blood check timed out"
     }
 }

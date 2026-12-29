@@ -199,7 +199,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     let rewrite = blood(lab, .Upgrade, new, report.to, "rewrite", [
         "--json", "rewrite", "--to", report.to.clone(), "--from", report.from.clone(), "--apply", "--allow-dirty",
     ])
-    let deps = if options.add_deps { add_missing_deps(lab, new, report.to, checkout.prefix)? } else { DepsStep {} }
+    let deps = if options.add_deps { add_missing_deps(lab, new, report.to)? } else { DepsStep {} }
     let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["--json", "lint", "--fix"])
     // Before the tests run again, so that no file they write ends up in the patch.
     let changes = try { read_changes(base, start, lab.copy, checkout.prefix)? } catch {

@@ -255,7 +255,7 @@ priv fn manifest_refuse_present(text: str, top: ManifestContainer, field: Option
         }
         if name == package { present = true }
     }
-    if present { fail ManifestUnclear { reason: "it already has an entry for $package in $list" } }
+    if present { fail ManifestUnclear { reason: "it already has an entry for $package in $list, and existing entries are not changed" } }
 }
 
 priv fn manifest_has_once(text: str, list: str, package: str) -> bool {

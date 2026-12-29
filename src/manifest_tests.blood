@@ -147,9 +147,9 @@ test "manifest: two additions one after the other" {
 
 test "manifest: refuses a package that is already listed" {
     assert manifest_dep_added(r#"Package { deps: [Dep { name: "new" }] }"#)
-        == "<it already has an entry for new in deps>"
+        == "<it already has an entry for new in deps, and existing entries are not changed>"
     assert manifest_dep_added(r#"Package { test_deps: [Dep { name: "new" }] }"#)
-        == "<it already has an entry for new in test_deps>"
+        == "<it already has an entry for new in test_deps, and existing entries are not changed>"
 }
 
 test "manifest: refuses lists it can't read for certain" {

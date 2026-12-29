@@ -79,7 +79,8 @@ member of the workspace and `Dep { name: "x", source: .Blood }` for one of Blood
 `test_deps` when only tests use the package, and leaves the rest of the file as it is. It never adds powers such as
 `caps` or `allow_ffi`, and never changes an existing entry. What needs powers, is another kind of package, or is refused
 by the compiler is undone and listed as work left to do by hand. `added_deps` in `report.json` and the pull request text
-list every added entry. `--no-add-deps` turns it off.
+list every added entry. When the project is one member of a workspace, only `package.blood` files in its own folder are
+edited. `--no-add-deps` turns the step off.
 
 ## Develop
 

@@ -58,7 +58,8 @@ Action only downloads its prebuilt binary and runs it.
   skipped. `--apply` needs a clean Git tree unless `--allow-dirty` is given.
 - `blood rewrite` does not run on Windows. Blood needs Clang 16+ on Linux.
 - `blood --json check --all-errors` lists `undeclared_dep` errors in `diagnostics`, one error per element.
-- `blood --json pkg info NAME` says whether a package is a workspace member and its folder.
+- `blood --json pkg info NAME` says whether a package is a workspace member and its folder, from the
+  workspace root even when it runs in a member. `package.lock` is at that root too.
   `blood --json pkg search` prints the catalog of Blood's own packages without a network.
 - `blood pkg update` refuses entries that lack needed powers (exit 3 with `authority_required`, or 1)
   and then changes nothing. Only `blood check` refuses dependency cycles between members.

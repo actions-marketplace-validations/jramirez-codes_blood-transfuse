@@ -61,19 +61,8 @@ pub fn is_package_name(name: str) -> bool {
 /// The missing entries in a run of `blood --json check --all-errors`, one for each pair of packages.
 pub fn missing_deps(ran: Ran) -> MissingDeps {
     let found = MissingDeps {}
-    if !(ran.outcome is .Exited(_)) {
-        return found
-    }
-    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
-    let .Some(result) = parsed else { return found }
-    let .Some(diagnostics) = result.get_view("diagnostics") else { return found }
-    if !diagnostics.is_array() {
-        return found
-    }
     let lines: Vec<str> = []
-    for i in 0..diagnostics.len() {
-        let .Some(element) = diagnostics.at_view(i) else { return MissingDeps {} }
-        let .Some(text) = element.as_str() else { return MissingDeps {} }
+    for text in missing_diagnostics(ran) ?? [] {
         // Only the start counts: later lines quote the project's code.
         if text.starts_with(MISSING_PREFIX) {
             let end = text.find("\n") ?? text.len()
@@ -92,6 +81,44 @@ pub fn missing_deps(ran: Ran) -> MissingDeps {
         }
     }
     found
+}
+
+/// Why a run of `blood --json check` doesn't tell what is missing, if it doesn't. One that exited
+/// with 0 found no errors at all.
+pub fn missing_unknown(ran: Ran) -> Option<str> {
+    if ran.outcome == .Exited(0) || missing_diagnostics(ran) is .Some(_) {
+        return .None
+    }
+    let why = match ran.outcome {
+        .Exited(code) => match workspace_refusal(ran) {
+            .Some(message) => "blood check refused to read the workspace: $message",
+            .None => "blood check gave no readable result and exit code $code",
+        },
+        .Signalled(number) => "blood check was stopped by signal $number",
+        .TimedOut => "blood check timed out",
+        .CouldNotRun(reason) => "blood check could not run: $reason",
+    }
+    .Some(missing_line(why))
+}
+
+/// The errors of a run of `blood --json check` that exited, or `.None` if they can't be read.
+priv fn missing_diagnostics(ran: Ran) -> Option<Vec<str>> {
+    if !(ran.outcome is .Exited(_)) {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    let .Some(result) = parsed else { return .None }
+    let .Some(diagnostics) = result.get_view("diagnostics") else { return .None }
+    if !diagnostics.is_array() {
+        return .None
+    }
+    let texts: Vec<str> = []
+    for i in 0..diagnostics.len() {
+        let .Some(element) = diagnostics.at_view(i) else { return .None }
+        let .Some(text) = element.as_str() else { return .None }
+        texts.push(text.clone())
+    }
+    .Some(texts)
 }
 
 /// Why `blood --json check` refused to read the workspace at all, if it did.
@@ -158,6 +185,11 @@ pub fn update_refusal(ran: Ran) -> str {
         .TimedOut => "blood pkg update timed out",
         .CouldNotRun(reason) => "blood pkg update could not run: $reason",
     }
+    missing_line(why)
+}
+
+/// `why` on one line of at most `MISSING_REFUSAL_BYTES`.
+priv fn missing_line(why: str) -> str {
     let line = why.replace("\n", " ").replace("\r", " ")
     if line.len() <= MISSING_REFUSAL_BYTES {
         return line
@@ -174,11 +206,18 @@ priv fn missing_read(line: str) -> Option<MissingDep> {
     if parts.len() < 11 || parts[0] != "" || parts[2] != " belongs to package " || parts[4] != ", which package " {
         return .None
     }
-    if parts[6] != "'s " || parts[7] != "package.blood" || parts[8] != " does not list in " || parts[9] != "deps" {
+    if parts[6] != "'s " || parts[7] != "package.blood" {
+        return .None
+    }
+    // Other code uses an entry that is only for tests: `deps` lacks it.
+    let for_tests = parts[8] == " lists only in " && parts[9] == "test_deps"
+    if !for_tests && (parts[8] != " does not list in " || parts[9] != "deps") {
         return .None
     }
     let list: DepList = .Deps
-    if !parts[10].starts_with(": ") {
+    if for_tests {
+        if !parts[10].starts_with(": ") { return .None }
+    } else if !parts[10].starts_with(": ") {
         if parts.len() < 13 || parts[10] != " or " || parts[11] != "test_deps" || !parts[12].starts_with(": ") {
             return .None
         }

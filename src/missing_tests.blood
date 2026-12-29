@@ -6,6 +6,8 @@ const MISSING_EXEC: str = "[check] rejected undeclared_dep: `exec.NoSources` bel
 
 const MISSING_ARTERY: str = "[check] rejected undeclared_dep: `artery.diagnostics.Events` belongs to package `artery.diagnostics`, which package `artery.links`'s `package.blood` does not list in `deps` or `test_deps`: add `Dep { name: \"artery.diagnostics\" }` (artery.links.answered) (in packages/artery-links/links_tests.blood:213:1)"
 
+const MISSING_MOVE: str = "[check] rejected undeclared_dep: `b.two` belongs to package `b`, which package `a`'s `package.blood` lists only in `test_deps`: move `Dep { name: \"b\" }` from `test_deps` to `deps` (a.four) at a/a.blood:3:24 (expr 1)"
+
 const MISSING_QUOTE: str = "\n --> file:1:2\n  |\n1 | code"
 
 priv fn missing_checked(diagnostics: [str]) -> MissingDeps {
@@ -70,6 +72,7 @@ test "missing: each real message" {
     missing_expect_one(MISSING_UI, "ccsync", "ui.tokens", .Deps)
     missing_expect_one(MISSING_EXEC, "cli", "exec", .Deps)
     missing_expect_one(MISSING_ARTERY, "artery.links", "artery.diagnostics", .TestDeps)
+    missing_expect_one(MISSING_MOVE, "a", "b", .Deps)
     missing_expect_one("$MISSING_UI$MISSING_QUOTE", "ccsync", "ui.tokens", .Deps)
 }
 
@@ -122,6 +125,8 @@ test "missing: messages that don't match" {
     missing_expect_unread("[check] rejected undeclared_dep: `x.Y` belongs to package `lib`, which package `app`'s `package.blood` does not list in `deps` or `test_deps`")
     missing_expect_unread(missing_message("app", "lib", "`test_deps`"))
     missing_expect_unread(missing_message("app", "app", "`deps`"))
+    missing_expect_unread(MISSING_MOVE.replace("only in `test_deps`", "only in `deps`"))
+    missing_expect_unread(MISSING_MOVE.replace("`test_deps`: move", "`test_deps` or `deps`: move"))
     missing_expect_unread("[check] rejected undeclared_dep: `a`b` belongs to package `lib`, which package `app`'s `package.blood` does not list in `deps`: add it")
     missing_expect_unread("[check] rejected undeclared_dep: x `x.Y` belongs to package `lib`, which package `app`'s `package.blood` does not list in `deps`: add it")
 }
@@ -225,4 +230,17 @@ test "missing: a long refusal is one short line" {
     assert said.starts_with("blood pkg update could not run: é")
     assert said.contains("bytes left out")
     assert !said.contains("\n")
+}
+
+test "missing: why a check doesn't tell" {
+    let none: Option<str> = .None
+    assert missing_unknown(judge_exit(0, "", "")) == none
+    assert missing_unknown(judge_exit(1, "{\"diagnostics\":[]}", "")) == none
+    assert missing_unknown(judge_exit(1, "{\"diagnostics\":[1]}", "")) == .Some("blood check gave no readable result and exit code 1")
+    assert missing_unknown(judge_exit(2, "", "")) == .Some("blood check gave no readable result and exit code 2")
+    let refused = "{\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"one\\ntwo\"}"
+    assert missing_unknown(judge_exit(1, refused, "")) == .Some("blood check refused to read the workspace: one two")
+    assert missing_unknown(judge_ran(.TimedOut, "{\"diagnostics\":[]}", "")) == .Some("blood check timed out")
+    assert missing_unknown(judge_ran(.Signalled(9), "", "")) == .Some("blood check was stopped by signal 9")
+    assert missing_unknown(judge_ran(.CouldNotRun("no file"), "", "")) == .Some("blood check could not run: no file")
 }

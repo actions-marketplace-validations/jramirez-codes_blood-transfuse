@@ -30,6 +30,8 @@ priv struct DepsEntry {
 }
 
 priv struct DepsState {
+    /// The root of the workspace in the copy. The project can be a member below it. `.None` when unknown.
+    root: Option<str> = .None
     manifests: Vec<DepsManifest> = []
     added: Vec<DepsEntry> = []
     /// What stays missing: these are not tried again.
@@ -44,8 +46,6 @@ priv struct DepsTool {
     lab: Lab
     program: str
     version: str
-    /// The project's folder in the repository, "" for its root.
-    prefix: str
 }
 
 priv fn deps_blood(tool: DepsTool, name: str, words: Vec<str>) -> Ran needs { Runner, std.sys.Stdio } {
@@ -56,15 +56,45 @@ priv fn deps_check(tool: DepsTool) -> Ran needs { Runner, std.sys.Stdio } {
     deps_blood(tool, "check (missing dependency entries)", ["--json", "check", "--all-errors"])
 }
 
-/// Where the package.blood of a package in `folder` of the workspace is. Refuses links and
+/// The root of the workspace that the compiler uses for the project, `.None` when that is unclear.
+priv fn deps_root(tool: DepsTool) -> Option<str> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let project = tool.lab.project.clone()
+    if entry_kind(std.path.join(project, "workspace.blood"))? == .Some(.File) { return .Some(project) }
+    let text = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(project, "package.blood"), DEPS_MANIFEST_LIMIT)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let .Some(name) = manifest_name(text) else { return .None }
+    if !is_package_name(name) { return .None }
+    // The compiler names the project's own folder from the root, so the rest of its path is the root.
+    let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", name.clone()])
+    let .Member(folder) = package_home(info, name) else { return .None }
+    if folder == "." { return .Some(project) }
+    let end = "/$folder"
+    if !project.ends_with(end) { return .None }
+    let root: str = project[..project.len() - end.len()].clone()
+    if root != tool.lab.copy && !root.starts_with("${tool.lab.copy}/") { return .None }
+    .Some(root)
+}
+
+/// Where the package.blood of a package in `folder` of the workspace at `root` is. Refuses links and
 /// everything outside the project.
-priv fn deps_manifest_path(project: str, folder: str) -> str needs { std.sys.Fs } fails { ManifestUnclear, EngineError } {
-    let at = project.clone()
+priv fn deps_manifest_path(root: str, project: str, folder: str) -> str needs { std.sys.Fs } fails { ManifestUnclear, EngineError } {
+    let parts: Vec<str> = if folder == "." { [] } else { folder.split("/") }
+    for part in parts {
+        if part == "" || part == "." || part == ".." {
+            fail ManifestUnclear { reason: "its package.blood is outside the project" }
+        }
+    }
+    let whole = if folder == "." { root.clone() } else { std.path.join(root, folder) }
+    if whole != project && !whole.starts_with("$project/") {
+        fail ManifestUnclear { reason: "its package.blood is outside the project" }
+    }
+    let at = root.clone()
     if folder != "." {
-        for part in folder.split("/") {
-            if part == "" || part == "." || part == ".." {
-                fail ManifestUnclear { reason: "its folder is not inside the project" }
-            }
+        for part in parts {
             at = std.path.join(at, part)
             if entry_kind(at)? != .Some(.Dir) {
                 fail ManifestUnclear { reason: "its folder is not a plain folder in the project" }
@@ -87,7 +117,10 @@ priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 ne
     let .Member(folder) = package_home(info, user) else {
         fail ManifestUnclear { reason: "Blood does not say where in this project that package is" }
     }
-    let path = deps_manifest_path(tool.lab.project, folder)?
+    let .Some(root) = state.root else {
+        fail ManifestUnclear { reason: "the root of its workspace could not be found" }
+    }
+    let path = deps_manifest_path(root, tool.lab.project, folder)?
     let text = try {
         std.text.from_utf8_slice(std.sys.Fs.read_regular_bounded_nofollow(path, DEPS_MANIFEST_LIMIT)?.view_of())?
     } catch {
@@ -97,9 +130,7 @@ priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 ne
     if manifest_name(text) != .Some(user.clone()) {
         fail ManifestUnclear { reason: "the package.blood in its folder does not clearly have that name" }
     }
-    let shown = "package.blood"
-    if folder != "." { shown = "$folder/$shown" }
-    if tool.prefix != "" { shown = "${tool.prefix}/$shown" }
+    let shown: str = path[tool.lab.copy.len() + 1..].clone()
     state.manifests.push(DepsManifest { user: user.clone(), path: move path, shown: move shown, text: move text })
     state.manifests.len() - 1
 }
@@ -177,6 +208,10 @@ priv fn deps_plan(tool: DepsTool, mut state: DepsState, missing: Vec<MissingDep>
             for entry in state.added {
                 if entry.at == at && entry.package == dep.package { before = .Some(entry.clone()) }
             }
+            // First, because an entry the project already has is the better reason to stop.
+            let _ = deps_render(state, at, deps_joined(state.added, [
+                DepsEntry { at, package: dep.package.clone(), list: dep.list, official: false },
+            ]))?
             let official = if before is .Some(entry) {
                 // Only an entry for tests can still be missing, for other code.
                 if entry.list == .Deps || dep.list == .TestDeps { continue }
@@ -208,13 +243,14 @@ priv fn deps_write(state: DepsState, entries: Vec<DepsEntry>) needs { std.sys.Fs
     }
 }
 
-priv fn deps_lock_path(tool: DepsTool) -> str {
-    std.path.join(tool.lab.project, "package.lock")
+/// It is at the root of the workspace, which can be above the project.
+priv fn deps_lock_path(tool: DepsTool, state: DepsState) -> str {
+    std.path.join(state.root ?? tool.lab.project.clone(), "package.lock")
 }
 
 /// The bytes of package.lock, or `.None` without one.
-priv fn deps_read_lock(tool: DepsTool) -> Option<Vec<u8>> needs { std.sys.Fs } fails { EngineError } {
-    let path = deps_lock_path(tool)
+priv fn deps_read_lock(tool: DepsTool, state: DepsState) -> Option<Vec<u8>> needs { std.sys.Fs } fails { EngineError } {
+    let path = deps_lock_path(tool, state)
     if entry_kind(path)?.is_none() { return .None }
     let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, DEPS_LOCK_LIMIT)? } catch {
         e => fail io_error("could not read", e)
@@ -222,8 +258,8 @@ priv fn deps_read_lock(tool: DepsTool) -> Option<Vec<u8>> needs { std.sys.Fs } f
     .Some(std.bytes.Bytes.into_vec(move bytes))
 }
 
-priv fn deps_restore_lock(tool: DepsTool, lock: Option<Vec<u8>>) needs { std.sys.Fs } fails { EngineError } {
-    let path = deps_lock_path(tool)
+priv fn deps_restore_lock(tool: DepsTool, state: DepsState, lock: Option<Vec<u8>>) needs { std.sys.Fs } fails { EngineError } {
+    let path = deps_lock_path(tool, state)
     let kind = entry_kind(path)?
     try {
         if lock is .Some(bytes) {
@@ -246,7 +282,7 @@ priv fn deps_missing_of(state: DepsState, entry: DepsEntry) -> MissingDep {
 /// batch is tried again in halves, so only the entries at fault are lost. Returns what is missing
 /// after that, or `.None` when nothing was added or that is unknown.
 priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEntry>) -> Option<MissingDeps> needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
-    let lock = deps_read_lock(tool)?
+    let lock = deps_read_lock(tool, state)?
     let missing: Option<MissingDeps> = .None
     let waiting: Vec<Vec<DepsEntry>> = [move wanted]
     while (try waiting.pop()).ok() is .Some(batch) {
@@ -260,17 +296,17 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
             refused = workspace_refusal(check)
             if refused.is_none() {
                 state.added = move entries
-                if !(check.outcome is .Exited(_)) {
+                if missing_unknown(check) is .Some(why) {
                     state.manual_work.push(ManualWork {
-                        message: "blood check did not finish after dependency entries were added, so more may be missing",
+                        message: "after dependency entries were added, it is unknown whether more are missing: $why",
                     })
                     for rest in waiting {
-                        for entry in rest { deps_give_up(mut state, deps_missing_of(state, entry), "", "blood check did not finish") }
+                        for entry in rest { deps_give_up(mut state, deps_missing_of(state, entry), "", why) }
                     }
                     return .None
                 }
                 missing = .Some(missing_deps(check))
-                lock = deps_read_lock(tool)?
+                lock = deps_read_lock(tool, state)?
                 continue
             }
         } else {
@@ -278,7 +314,7 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
         }
 
         deps_write(state, state.added)?
-        deps_restore_lock(tool, lock)?
+        deps_restore_lock(tool, state, lock)?
         let why = refused ?? ""
         if batch.len() > 1 && finished {
             let half = batch.len() / 2
@@ -302,11 +338,17 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
 }
 
 /// Adds the entries to the project's package.blood files that the new compiler says are missing.
-/// `prefix` is the project's folder in the repository.
-priv fn add_missing_deps(lab: Lab, program: str, version: str, prefix: str) -> DepsStep needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
-    let tool = DepsTool { lab: lab.clone(), program: program.clone(), version: version.clone(), prefix: prefix.clone() }
+priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs { Runner, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let tool = DepsTool { lab: lab.clone(), program: program.clone(), version: version.clone() }
     let state = DepsState {}
-    let missing = missing_deps(deps_check(tool))
+    let first = deps_check(tool)
+    if missing_unknown(first) is .Some(why) {
+        return DepsStep {
+            manual_work: [ManualWork { message: "it is unknown whether dependency entries are missing, so none were added: $why" }],
+        }
+    }
+    let missing = missing_deps(first)
+    if !missing.deps.is_empty() { state.root = deps_root(tool)? }
     for _ in 0..DEPS_ROUNDS {
         let wanted = deps_plan(tool, mut state, missing.deps)?
         if wanted.is_empty() { break }
