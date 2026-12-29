@@ -5,7 +5,7 @@ namespace transfuse
 pub const VERIFY_PREFIX: str = "verify: "
 
 /// Why a command was not run: it may need what an earlier one should have made.
-pub const VERIFY_SKIPPED: str = "not run, because an earlier verify command did not pass"
+pub const VERIFY_SKIPPED: str = "an earlier verify command did not pass"
 
 /// One of the project's own commands, run after `blood check` and `blood test`.
 @derive(Eq, Show)
