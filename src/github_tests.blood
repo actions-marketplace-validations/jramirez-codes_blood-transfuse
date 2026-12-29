@@ -364,6 +364,22 @@ test "github: another failure to create is not retried, and a bad number is refu
     }
 }
 
+test "github: a repository that lets no workflow open pull requests is told which setting to turn on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("github")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // GitHub's words, from a real run.
+        refuse(dir, 0, "gh: GitHub Actions is not permitted to create or approve pull requests. (HTTP 403)\n")?
+        provide { Runner.FakeGh(dir.clone()) } {
+            let said = create_error(github(dir), PullText { title: "t", body: "b", draft: true })
+            assert said.contains("turn on \"Allow GitHub Actions to create and approve pull requests\" in the repository's Settings > Actions > General")
+            assert said.ends_with("GitHub said: gh: GitHub Actions is not permitted to create or approve pull requests. (HTTP 403)")
+        }
+        assert seen(dir, "argv-1") == ""
+    }
+}
+
 test "github: a new title and text arrive unchanged" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("github")?

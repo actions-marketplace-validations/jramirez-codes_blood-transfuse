@@ -146,7 +146,7 @@ leaves no report.
 - If your default branch changes during a run, that run publishes nothing. The next one does.
 - It doesn't go back to an older Blood version than its last pull request was for. To do that on purpose, delete the branch
   `blood-transfuse/upgrade` first.
-- Private repositories on GitHub's free plan have no drafts. There the pull request only says that it needs work.
+- Where GitHub doesn't support drafts, the pull request only says that it needs work.
 - When GitHub refuses to turn a pull request into a draft for another reason, the text says that it needs work, and each run
   tries again. When GitHub gives no answer, nothing is pushed.
 - Without changes there is no pull request, even when something needs work: the run's results say what.
