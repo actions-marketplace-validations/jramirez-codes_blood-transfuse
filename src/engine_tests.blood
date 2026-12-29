@@ -311,6 +311,10 @@ test "engine: exit statuses" {
         assert run_cli(["--help"]) == 0
         assert run_cli(["--version"]) == 0
         assert run_cli(["--nope"]) == 2
-        assert run_cli(["/no/such/folder", "--from", "0.0.9", "--to", "0.0.10"]) == 1
+        // Never the default `--out`: a run clears it, and here that's the developer's own.
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        let out = std.path.join(t.path(), "out")
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert run_cli(["/no/such/folder", "--from", "0.0.9", "--to", "0.0.10", "--out", out]) == 1
     }
 }

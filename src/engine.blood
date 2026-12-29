@@ -190,13 +190,18 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     // In new folders, because the project's code can have changed anything in the old ones, and
     // may even still be running.
     let lab = new_lab(base, std.path.join(work, "after"), checkout.prefix, options.timeout_s)?
+    let start = read_start(base, lab.copy)?
     let update = blood(lab, .Upgrade, new, report.to, "pkg update", ["pkg", "update"])
     let rewrite = blood(lab, .Upgrade, new, report.to, "rewrite", [
         "--json", "rewrite", "--to", report.to.clone(), "--from", report.from.clone(), "--apply", "--allow-dirty",
     ])
     let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["--json", "lint", "--fix"])
     // Before the tests run again, so that no file they write ends up in the patch.
-    let changes = read_changes(base, lab.copy, checkout.prefix)?
+    let changes = try { read_changes(base, start, lab.copy, checkout.prefix)? } catch {
+        EngineError { message } => Changes {
+            left_out: [ManualWork { message: "the changes could not be read, so the patch is empty: $message" }],
+        }
+    }
     if pin.is_some() {
         let now: Option<str> = try { read_pin(lab.project)? } catch {
             EngineError { message } => {
@@ -222,12 +227,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
             ..item
         })
     }
-    for name in changes.outside {
-        report.manual_work.push(ManualWork {
-            path: "$name",
-            message: "changed too, but it is outside the project, so it is not in the patch",
-        })
-    }
+    for item in changes.left_out { report.manual_work.push(item.clone()) }
     report.lint_unapplied = lint_unapplied(lint.ran)
     for f in [move check_before, move test_before, move update, move rewrite, move lint, move check_after, move test_after] {
         report.commands.push(command_report(f))
