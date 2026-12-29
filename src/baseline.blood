@@ -1,0 +1,12 @@
+namespace transfuse
+
+/// Whether `blood pkg fetch` only failed because the project has no package.lock, so there is
+/// nothing to fetch.
+pub fn nothing_to_fetch(ran: Ran) -> bool {
+    false
+}
+
+/// Why the runs with the old compiler, Blood `version`, say nothing about the code, in one line.
+pub fn no_baseline(version: str, fetch: Ran, check: Ran, tests: Ran) -> Option<str> {
+    .None
+}

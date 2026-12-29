@@ -131,8 +131,8 @@ test "engine: a clean upgrade" {
         let report = run_upgrade(b.options)?
         assert report.status == .Clean
         assert !report.pin_held
-        assert calls(b, "0.0.9") == "check\n--json test\n"
-        assert calls(b, "0.0.10") == "pkg update\n--json rewrite --to 0.0.10 --from 0.0.9 --apply --allow-dirty\n--json lint --fix\ncheck\n--json test\n"
+        assert calls(b, "0.0.9") == "pkg fetch\ncheck\n--json test\n"
+        assert calls(b, "0.0.10") == "pkg update\npkg fetch\n--json rewrite --to 0.0.10 --from 0.0.9 --apply --allow-dirty\n--json lint --fix\ncheck\n--json test\n"
         assert result(b, "report.json")?.contains("\"status\": \"clean\"")
         assert result(b, "pr_body.md")?.contains("from 0.0.9 to 0.0.10")
 
@@ -222,10 +222,10 @@ test "engine: goes on after failing steps and records them" {
         on(b, "0.0.10", "check", "echo refused >&2; exit 1")?
         let report = run_upgrade(b.options)?
         assert report.status == .NeedsWork
-        assert report.commands.len() == 7
-        assert report.commands[2].command == "pkg update"
-        assert report.commands[2].exit_code == .Some(1)
-        assert report.commands[2].output == "no network"
+        assert report.commands.len() == 9
+        assert report.commands[3].command == "pkg update"
+        assert report.commands[3].exit_code == .Some(1)
+        assert report.commands[3].output == "no network"
         assert names(report.failures.new) == "check:whole"
     }
 }
@@ -252,9 +252,9 @@ test "engine: a timeout is not judged, and later steps still run" {
         on(b, "0.0.10", "check", "sleep 30")?
         let report = run_upgrade(b.options)?
         assert report.status == .NeedsWork
-        assert report.commands[5].outcome == "timed_out" && report.commands[5].exit_code == .None
+        assert report.commands[7].outcome == "timed_out" && report.commands[7].exit_code == .None
         assert names(report.failures.not_judged) == "check:whole"
-        assert report.commands[6].exit_code == .Some(0)
+        assert report.commands[8].exit_code == .Some(0)
     }
 }
 

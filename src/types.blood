@@ -97,7 +97,7 @@ pub struct CommandReport {
     pub outcome: str
     pub exit_code: Option<u64>
     /// It did its job. Also true for a `lint --fix` that only left warnings, and for a `test` that
-    /// found no tests.
+    /// found no tests, or a `pkg fetch` without a package.lock.
     pub ok: bool
     pub duration_ms: u64
     /// Shortened, and written by the project's own code and tools: untrusted.
@@ -125,6 +125,9 @@ pub struct Report {
     pub pin_held: bool = false
     pub commands: Vec<CommandReport> = []
     pub comparisons: Vec<ComparisonReport> = []
+    /// Why the old compiler never got to look at the code, or "". Then no later failure is judged.
+    /// Quotes the compiler: untrusted.
+    pub no_baseline: str = ""
     pub failures: Failures = Failures {}
     pub manual_work: Vec<ManualWork> = []
     /// Automatic fixes that `blood lint --fix` knows about but did not apply. Not a failure.
