@@ -136,7 +136,8 @@ leaves no report.
 - One project per repository, on github.com, and only from the default branch.
 - Linux runners on x86_64 or arm64 with Ubuntu 24.04 or newer. GitHub's own have all it needs. A self-hosted one needs `git`,
   `curl` and Clang 16 or newer for `upgrade`, and `git`, `curl`, `gh` and `prlimit` for `publish`.
-- If your repository or organization only allows chosen actions, allow `jramirez-codes/blood-transfuse` and `actions/*`.
+- If your repository or organization only allows chosen actions, allow `jramirez-codes/blood-transfuse**@*` and
+  `actions/*`.
 - Submodules are empty in the copy that it upgrades, so a project that needs them to build can't be judged.
 - If someone else adds commits to `blood-transfuse/upgrade`, it leaves the branch alone. Merge the pull request or delete the
   branch to get the next one.
@@ -160,10 +161,11 @@ leaves no report.
 
 ## Run it
 
-You need Linux on x86_64 or arm64, `git`, `curl` and Clang 16 or newer. Download the program and check it:
+You need Linux on x86_64 or arm64, `git`, `curl` and Clang 16 or newer. Download the program and check it.
+On arm64, set `arch=arm64`:
 
 ```sh
-arch=x86_64 # or arm64
+arch=x86_64
 releases=https://github.com/jramirez-codes/blood-transfuse/releases
 version=$(curl -fsSL -o /dev/null -w '%{url_effective}' $releases/latest | sed 's|.*/v||')
 file=blood-transfuse-$version-linux-$arch
