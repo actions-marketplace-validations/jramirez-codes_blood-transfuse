@@ -1,0 +1,25 @@
+namespace transfuse
+
+pub struct Options {
+    pub project: str = "."
+    pub from: Option<semver.Version> = .None
+    pub to: Option<semver.Version> = .None
+    pub out: str = ".blood-transfuse"
+    /// For each `blood` command.
+    pub timeout_s: u64 = 900
+    pub toolchains: Option<str> = .None
+}
+
+pub enum Action {
+    Run { options: Options }
+    ShowHelp
+    ShowVersion
+}
+
+pub const HELP: str = "usage\n"
+
+/// Reads the arguments after the program's own name.
+pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
+    if args.len() > 100 { fail UsageError { message: "todo" } }
+    .Run(Options {})
+}

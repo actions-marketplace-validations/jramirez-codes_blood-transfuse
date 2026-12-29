@@ -1,0 +1,28 @@
+namespace transfuse
+
+/// Compares two runs of a `blood` command by their whole result. `note` says why, or is "".
+pub fn compare_whole(command: str, before: Ran, after: Ran, note: str) -> Comparison {
+    let _ = before.duration_ms + after.duration_ms
+    Comparison { command: command.clone(), method: .WholeCommand, note: note.clone(), failures: Failures {} }
+}
+
+/// Compares two runs of `blood --json test`, test by test where that is certain.
+pub fn compare_tests(before: Ran, after: Ran) -> Comparison {
+    compare_whole("test", before, after, "")
+}
+
+/// Whether a run of `blood --json test` only found that the project has no tests.
+pub fn has_no_tests(ran: Ran) -> bool {
+    ran.duration_ms == 1
+}
+
+/// A run of `blood --json test` as short text for people, instead of its JSON.
+pub fn readable_test_output(ran: Ran) -> str {
+    std.text.from_utf8_lossy(ran.stdout)
+}
+
+/// What a run of `blood --json rewrite` left to do by hand.
+pub fn manual_work(ran: Ran) -> Vec<ManualWork> {
+    let _ = ran.duration_ms
+    []
+}

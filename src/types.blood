@@ -1,0 +1,125 @@
+namespace transfuse
+
+/// Wrong usage: exit status 2.
+@derive(Eq, Show)
+pub struct UsageError {
+    pub message: str
+}
+
+/// The engine itself could not go on: exit status 1.
+@derive(Eq, Show)
+pub struct EngineError {
+    pub message: str
+}
+
+/// How a command ended. Only `Exited` says something about the project.
+@derive(Eq, Show)
+pub enum Outcome {
+    Exited { code: u64 }
+    Signalled { number: u64 }
+    TimedOut
+    CouldNotRun { why: str }
+}
+
+/// One finished command, with the exact bytes it wrote.
+pub struct Ran {
+    pub outcome: Outcome
+    pub stdout: Vec<u8> = []
+    pub stderr: Vec<u8> = []
+    pub duration_ms: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Status {
+    UpToDate
+    Clean
+    NeedsWork
+}
+
+/// One failure. Without a `test`, it's the result of the whole command.
+@derive(Eq, Show, std.Json)
+pub struct Failure {
+    pub command: str
+    pub test_name: Option<str> = .None
+    pub detail: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Failures {
+    pub new: Vec<Failure> = []
+    pub already_failing: Vec<Failure> = []
+    pub fixed: Vec<Failure> = []
+    pub not_judged: Vec<Failure> = []
+}
+
+/// How the failures of a command were told apart.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Method {
+    SingleTests
+    WholeCommand
+}
+
+pub struct Comparison {
+    pub command: str
+    pub method: Method
+    /// Why single tests could not be compared, or "".
+    pub note: str = ""
+    pub failures: Failures
+}
+
+/// Work `blood rewrite` left to a person. `line` and `column` are 0 when unknown.
+@derive(Eq, Show, std.Json)
+pub struct ManualWork {
+    pub path: str = ""
+    pub line: u64 = 0
+    pub column: u64 = 0
+    pub symbol: str = ""
+    pub message: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Phase {
+    Before
+    Upgrade
+    After
+}
+
+@derive(std.Json)
+pub struct CommandReport {
+    pub phase: Phase
+    /// The words after `blood`, such as `pkg update`.
+    pub command: str
+    pub toolchain: str
+    /// `exited`, `signalled`, `timed_out` or `could_not_run`.
+    pub outcome: str
+    pub exit_code: Option<u64>
+    pub duration_ms: u64
+    /// Shortened, and written by the project's own code and tools: untrusted.
+    pub output: str
+}
+
+@derive(std.Json)
+pub struct ComparisonReport {
+    pub command: str
+    pub method: Method
+    pub note: str
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub schema_version: u64 = 1
+    pub status: Status
+    pub from: str
+    pub to: str
+    /// The project's folder in the repository, `.` for its root.
+    pub project: str
+    /// `blood rewrite` left the `toolchain:` pin on an older version.
+    pub pin_held: bool = false
+    pub commands: Vec<CommandReport> = []
+    pub comparisons: Vec<ComparisonReport> = []
+    pub failures: Failures = Failures {}
+    pub manual_work: Vec<ManualWork> = []
+}

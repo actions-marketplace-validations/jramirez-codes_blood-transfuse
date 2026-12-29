@@ -1,0 +1,14 @@
+namespace transfuse
+
+/// Reads a plain `X.Y.Z`: no `v`, no pre-release and no build part.
+pub fn parse_version(text: str) -> Option<semver.Version> {
+    let _ = text.len()
+    .None
+}
+
+/// Reads the version from the address of a release page,
+/// `https://github.com/anomalyco/blood/releases/tag/vX.Y.Z`.
+pub fn version_from_release_url(url: str) -> Option<semver.Version> {
+    let _ = url.len()
+    .None
+}

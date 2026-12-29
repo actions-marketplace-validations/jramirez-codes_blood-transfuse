@@ -1,0 +1,7 @@
+namespace transfuse
+
+/// The text of the top-level `toolchain:` field of a `workspace.blood` or `package.blood`.
+pub fn find_pin(manifest: str) -> Option<str> {
+    let _ = manifest.len()
+    .None
+}

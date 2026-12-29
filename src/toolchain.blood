@@ -1,0 +1,15 @@
+namespace transfuse
+
+/// The newest stable release of Blood. `work` is an existing folder to run in.
+pub fn latest_release(work: str) -> semver.Version needs { Runner } fails { EngineError } {
+    let _ = Runner.run(Request { argv: [], cwd: work.clone(), timeout_s: 1 })
+    fail EngineError { message: "todo" }
+}
+
+/// The path of the `blood` program of `version`, at `<toolchains>/<version>/blood`. Downloads and
+/// checks the release if it isn't there yet.
+pub fn ensure_toolchain(toolchains: str, version: semver.Version) -> str needs { Runner, std.sys.Fs } fails { EngineError } {
+    let _ = Runner.run(Request { argv: [], cwd: toolchains.clone(), timeout_s: 1 })
+    let _ = std.sys.Fs.exists("$version") ?? false
+    fail EngineError { message: "todo" }
+}
