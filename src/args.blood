@@ -8,6 +8,8 @@ pub struct Options {
     /// For each `blood` command.
     pub timeout_s: u64 = 900
     pub toolchains: Option<str> = .None
+    /// Whether to add the dependency entries the new compiler asks for.
+    pub add_deps: bool = true
 }
 
 pub enum Action {

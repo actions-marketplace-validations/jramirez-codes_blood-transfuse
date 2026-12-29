@@ -1,0 +1,57 @@
+namespace transfuse
+
+/// The package.blood of package `user` lacks an entry for `package`. Both are valid package names.
+@derive(Eq, Show)
+pub struct MissingDep {
+    pub user: str
+    pub package: str
+    /// `TestDeps` when only tests use it.
+    pub list: DepList
+}
+
+pub struct MissingDeps {
+    pub deps: Vec<MissingDep> = []
+    /// Errors about missing entries that can't be read or name something that is no package.
+    pub unread: Vec<str> = []
+}
+
+/// Where a package comes from, as far as this program may add an entry for it.
+@derive(Eq, Show)
+pub enum PackageHome {
+    /// In this workspace, in `folder` from its root.
+    Member { folder: str }
+    /// Fetched from Blood's own repository.
+    Official
+    Other
+}
+
+/// Whether `name` is a package name by Blood's rules.
+pub fn is_package_name(name: str) -> bool {
+    false
+}
+
+/// The missing entries in a run of `blood --json check --all-errors`, one for each pair of packages.
+pub fn missing_deps(ran: Ran) -> MissingDeps {
+    MissingDeps {}
+}
+
+/// Why `blood --json check` refused to read the workspace at all, if it did.
+pub fn workspace_refusal(ran: Ran) -> Option<str> {
+    .None
+}
+
+/// What a run of `blood --json pkg info NAME` says about package `name`.
+pub fn package_home(ran: Ran, name: str) -> PackageHome {
+    .Other
+}
+
+/// The names in the catalog that `blood --json pkg search` prints, without those that can only be
+/// used inside Blood's own workspace.
+pub fn official_packages(ran: Ran) -> Vec<str> {
+    []
+}
+
+/// Why `blood pkg update` failed, on one line. When it asks for powers, all it asks for.
+pub fn update_refusal(ran: Ran) -> str {
+    ""
+}

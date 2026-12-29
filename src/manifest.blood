@@ -1,0 +1,18 @@
+namespace transfuse
+
+/// Why a package.blood can't be edited with certainty.
+@derive(Eq, Show)
+pub struct ManifestUnclear {
+    pub reason: str
+}
+
+/// The text of the top-level `name:` field of a package.blood.
+pub fn manifest_name(manifest: str) -> Option<str> {
+    .None
+}
+
+/// The package.blood `manifest` with one more entry in `list`, and every other byte as it was.
+/// `official` packages get `source: .Blood`. Entries never get anything else, such as `caps`.
+pub fn add_dep_entry(manifest: str, list: DepList, package: str, official: bool) -> str fails { ManifestUnclear } {
+    fail ManifestUnclear { reason: "not built yet" }
+}
