@@ -319,7 +319,7 @@ test "publish: files whose line ends Git normalises" {
         commit_crlf(b, "old.txt")?
         on(b, "0.0.10", "lint", "sed -i s/b/c/ old.txt; rm app.blood; echo x > 'a [new] file'")?
         upgraded(b)?
-        assert publish(b)?.starts_with("Opened")
+        assert publish(b)? == "Opened pull request #7. It is ready for review."
         assert github_git(b, ["show", "$BOT_BRANCH:old.txt"]) == "a\nc\n"
         assert github_git(b, ["diff", "--name-only", "main", BOT_BRANCH]) == "a [new] file\napp.blood\nold.txt\npackage.blood\n"
     }

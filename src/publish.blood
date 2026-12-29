@@ -105,10 +105,8 @@ priv fn push_bot_branch(checkout: Checkout, env: Vec<str>, job: Job, commit: str
     let own = env.clone()
     let login = std.enc.base64_str("x-access-token:${job.token}", .Standard)
     own.push("BLOOD_TRANSFUSE_LOGIN=AUTHORIZATION: basic $login")
-    let header = "http.$GITHUB.extraheader"
     let ran = run_git(checkout.root, .Some(move own), [
-        // The empty one drops a login that actions/checkout may have left.
-        "-c", "$header=", "--config-env=$header=BLOOD_TRANSFUSE_LOGIN",
+        "--config-env=http.$GITHUB.extraheader=BLOOD_TRANSFUSE_LOGIN",
         "push", "--quiet", "--no-verify", "--recurse-submodules=no", "--force-with-lease=refs/heads/$BOT_BRANCH:$old",
         "$GITHUB${job.repo}.git", "$commit:refs/heads/$BOT_BRANCH",
     ])
@@ -126,19 +124,21 @@ pub fn run_publish(options: PublishOptions) -> str needs { Runner, std.sys.Fs, s
         return "The patch is empty, so there is no pull request to open. See report.json in the results of the engine's job."
     }
     let job = read_job()?
-    let checkout = find_checkout(absolute(options.project)?)?
-    let project = if checkout.prefix == "" { "." } else { checkout.prefix.clone() }
+    let given = find_checkout(absolute(options.project)?)?
+    let project = if given.prefix == "" { "." } else { given.prefix.clone() }
     if report.project != project {
         fail EngineError { message: "the results are for another project folder than $project" }
     }
     let env = publish_env()
     let work = make_work_dir()?
     defer remove_work_dir(work)
-    let root = checkout.root.clone()
+    // A checkout of its own: only what is committed counts, and the given one stays as it is.
+    let commit = take_base(given, std.path.join(work, "base"), env.clone())?
+    let root = std.path.join(work, "copy")
+    copy_base(commit, root)?
+    let head = commit.commit.clone()
+    let checkout = Checkout { root: root.clone(), prefix: given.prefix.clone() }
     let own: Option<Vec<str>> = .Some(env.clone())
-    if !git(root, own, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
-        fail EngineError { message: "$root has uncommitted changes, and publish needs a fresh checkout" }
-    }
     let patch = std.path.join(work, "changes.patch")
     write_file(patch, results.patch)?
     let names = inspect_patch(checkout, env, work, patch)?
@@ -160,7 +160,6 @@ pub fn run_publish(options: PublishOptions) -> str needs { Runner, std.sys.Fs, s
     if plan is .Declined(number) {
         return "Pull request #$number for this upgrade was closed, so it is not opened again. Reopen it to get updates."
     }
-    let head = git_word(root, own, ["rev-parse", "--verify", "HEAD^{commit}"])?
     let old = ""
     let last: Option<BranchCommit> = .None
     if read_bot_branch(github, BOT_BRANCH, head)? is .Some(branch) {
