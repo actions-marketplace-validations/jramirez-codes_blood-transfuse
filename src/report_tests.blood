@@ -482,3 +482,109 @@ test "report: the JSON lists added dependency entries" {
     assert json.contains("\"added_deps\"")
     assert json.contains("\"list\": \"test_deps\"")
 }
+
+/// A report with the fixed checks passing and the project's own commands in `before` and `after`, each
+/// as (line, outcome, exit code, output).
+priv fn report_verified(
+    status: Status,
+    before: Vec<(str, str, Option<u64>, str)>,
+    after: Vec<(str, str, Option<u64>, str)>,
+) -> Report {
+    let report = report_sample(status)
+    for (phase, runs) in [(Phase.Before, before.clone()), (Phase.After, after.clone())] {
+        report.commands.push(report_command(phase, "check", "exited", .Some(0), ""))
+        report.commands.push(report_command(phase, "test", "exited", .Some(0), ""))
+        for run in runs {
+            match run {
+                (line, outcome, exit_code, output) => report.commands.push(
+                    report_command(phase, "$VERIFY_PREFIX$line", outcome, exit_code, output),
+                )
+            }
+        }
+    }
+    report
+}
+
+test "report: a clean report shows the project's own commands" {
+    let runs: Vec<(str, str, Option<u64>, str)> = [
+        ("python3 tools/probe.py", "exited", .Some(0), "probe output"), ("make smoke", "exited", .Some(0), ""),
+    ]
+    let body = pr_body(report_verified(.Clean, runs, runs))
+    let section = "### The project's own commands (2)\n\nRun in this order after blood check and blood test, before and after the upgrade. After one that does not pass, the rest are not run.\n\n```text\npython3 tools/probe.py\n  before: passed, after: passed\nmake smoke\n  before: passed, after: passed\n```"
+    assert body.contains("|---|---|---|\n| blood check | passed | passed |\n| blood test | passed | passed |\n\n$section")
+    assert body.contains("The project checks and its tests pass with the new compiler. The project's own commands pass too.")
+    let outside = report_check_outside(body)
+    assert !outside.contains("probe") && !outside.contains("make smoke")
+
+    let advised = pr_body(report_verified(.CleanWithAdvice, runs, runs))
+    assert advised.contains("The project's own commands pass too. **There is advice to read before merging**")
+}
+
+test "report: how each of the project's own commands ended" {
+    let before: Vec<(str, str, Option<u64>, str)> = [
+        ("a", "timed_out", .None, ""), ("b", "could_not_run", .None, VERIFY_SKIPPED),
+        ("c", "could_not_run", .None, "no such program"), ("d", "exited", .Some(3), ""),
+    ]
+    let after: Vec<(str, str, Option<u64>, str)> = [
+        ("a", "exited", .Some(2), "no tests"), ("b", "signalled", .None, ""),
+    ]
+    let body = pr_body(report_verified(.NeedsWork, before, after))
+    assert body.contains(
+        "```text\na\n  before: timed out, after: failed (exit 2)\nb\n  before: not run, after: stopped by a signal\nc\n  before: could not run, after: not run\nd\n  before: failed (exit 3), after: not run\n```",
+    )
+    assert !body.contains("The project's own commands pass too.")
+}
+
+test "report: a line given twice shows the result of each run" {
+    let before: Vec<(str, str, Option<u64>, str)> = [("make", "exited", .Some(0), ""), ("make", "exited", .Some(1), "")]
+    let after: Vec<(str, str, Option<u64>, str)> = [("make", "exited", .Some(4), ""), ("make", "exited", .Some(0), "")]
+    let body = pr_body(report_verified(.NeedsWork, before, after))
+    assert body.contains("make\n  before: passed, after: failed (exit 4)\nmake\n  before: failed (exit 1), after: passed\n```")
+}
+
+test "report: hostile text of the project's own commands stays inside the fences" {
+    let text = "x\n``````\n@someone </details>\r\n# x\u{2028}```"
+    let runs: Vec<(str, str, Option<u64>, str)> = [(text.clone(), "exited", .Some(1), text.clone())]
+    let report = report_verified(.NeedsWork, runs, runs)
+    let failure = Failure { command: "$VERIFY_PREFIX$text", detail: text.clone() }
+    report.failures.new.push(failure.clone())
+    report.failures.not_judged.push(failure.clone())
+    report.failures.already_failing.push(failure.clone())
+    report.failures.fixed.push(failure.clone())
+    let body = pr_body(report)
+    let outside = report_check_outside(body)
+    assert !outside.contains("someone") && !outside.contains("details") && !outside.contains("# x\n")
+    assert !outside.contains("`") && !outside.contains("verify:")
+    assert body.contains("### New failures (1)\n\n") && body.contains("### Fixed (1)\n\n")
+    assert body.contains("\nverify: x `````` @\u{200B}someone </details> # x ```")
+    assert !body.contains("blood verify")
+}
+
+test "report: the project's own commands stop at 20" {
+    let runs: Vec<(str, str, Option<u64>, str)> = []
+    for i in 0u64..25 {
+        runs.push(("run$i", "exited", .Some(0), ""))
+    }
+    let body = pr_body(report_verified(.Clean, runs, runs))
+    assert body.contains("### The project's own commands (25)")
+    assert body.contains("run19\n  before: passed, after: passed\nand 5 more in report.json\n```")
+    assert !body.contains("run20")
+}
+
+test "report: own commands that failed with both compilers may hide new problems" {
+    let note = "Some of the project's own commands failed with both compilers and are compared as a whole, so new problems may be hidden among the old ones."
+    let runs: Vec<(str, str, Option<u64>, str)> = [("make", "exited", .Some(1), "")]
+    let report = report_verified(.NeedsWork, runs, runs)
+    assert !pr_body(report).contains(note)
+    report.failures.already_failing.push(Failure { command: "verify: make", detail: "" })
+    let body = pr_body(report)
+    assert body.contains("\n\n$note\n\n")
+    assert body.contains("### Already failing before (1)\n\n```text\nverify: make\n```")
+}
+
+test "report: without own commands nothing is said about them" {
+    for status in [Status.Clean, Status.CleanWithAdvice, Status.NeedsWork] {
+        let body = pr_body(report_verified(status, [], []))
+        assert !body.contains("verify") && !body.contains("own commands")
+    }
+}

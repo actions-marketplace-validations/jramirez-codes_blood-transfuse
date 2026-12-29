@@ -27,11 +27,18 @@ priv fn report_up_to_date(report: Report) -> str {
 priv fn report_body(report: Report, blocks: bool, advice: bool) -> str {
     let parts: Vec<str> = []
     parts.push("Upgrades Blood from ${report.from} to ${report.to}.")
+    let has_verify = false
+    for c in report.commands {
+        if is_verify(c.command) { has_verify = true }
+    }
     if report.status == .Clean || report.status == .CleanWithAdvice {
         let text = if report_cell(report, .After, "test") == "no tests" {
             "The project checks with the new compiler. It has no tests."
         } else {
             "The project checks and its tests pass with the new compiler."
+        }
+        if has_verify {
+            text.push(" The project's own commands pass too.")
         }
         if report.status == .CleanWithAdvice {
             text.push(" **There is advice to read before merging**, because behaviour can change without a failing test.")
@@ -48,6 +55,9 @@ priv fn report_body(report: Report, blocks: bool, advice: bool) -> str {
         table.push("\n| blood $command | $before | $after |")
     }
     parts.push(move table)
+    if has_verify {
+        report_verify(mut parts, report, blocks)
+    }
 
     if !report.no_baseline.is_empty() {
         parts.push("### No baseline")
@@ -164,6 +174,15 @@ priv fn report_body(report: Report, blocks: bool, advice: bool) -> str {
             "blood check failed with both compilers and is compared as a whole, so new problems may be hidden among the old ones.",
         )
     }
+    let verify_failed = false
+    for f in report.failures.already_failing {
+        if is_verify(f.command) { verify_failed = true }
+    }
+    if verify_failed {
+        parts.push(
+            "Some of the project's own commands failed with both compilers and are compared as a whole, so new problems may be hidden among the old ones.",
+        )
+    }
     if report_compared_whole(report, "test", true) {
         let text = "Single tests could not be compared, so the results are for the whole test command."
         if report_failed_both(report, "test") {
@@ -185,15 +204,50 @@ priv fn report_body(report: Report, blocks: bool, advice: bool) -> str {
 priv fn report_cell(report: Report, phase: Phase, command: str) -> str {
     for c in report.commands {
         if c.phase != phase || c.command != command { continue }
-        if c.outcome == "timed_out" { return "timed out" }
-        if c.outcome == "signalled" { return "stopped by a signal" }
-        if c.outcome != "exited" { return "could not run" }
-        let .Some(code) = c.exit_code else { return "could not run" }
-        if code == 0 { return "passed" }
-        if command == "test" && code == 2 && c.output == "no tests" { return "no tests" }
-        return "failed (exit $code)"
+        return report_result(c)
     }
     "not run"
+}
+
+/// How one command ended, in our own words.
+priv fn report_result(c: CommandReport) -> str {
+    if c.outcome == "timed_out" { return "timed out" }
+    if c.outcome == "signalled" { return "stopped by a signal" }
+    if c.outcome == "could_not_run" && c.output == VERIFY_SKIPPED && is_verify(c.command) { return "not run" }
+    if c.outcome != "exited" { return "could not run" }
+    let .Some(code) = c.exit_code else { return "could not run" }
+    if code == 0 { return "passed" }
+    if c.command == "test" && code == 2 && c.output == "no tests" { return "no tests" }
+    "failed (exit $code)"
+}
+
+/// The project's own commands with how each ended before and after. A line can be given twice, so the
+/// two runs of a command are matched by their place in the order.
+priv fn report_verify(mut parts: Vec<str>, report: Report, blocks: bool) {
+    let after: Vec<str> = []
+    for c in report.commands {
+        if c.phase == .After && is_verify(c.command) { after.push(report_result(c)) }
+    }
+    let entries: Vec<str> = []
+    let total: u64 = 0
+    for c in report.commands {
+        if c.phase != .Before || !is_verify(c.command) { continue }
+        if entries.len() < 20 {
+            let bare = c.command[VERIFY_PREFIX.len()..c.command.len()].clone()
+            let line = report_line(bare)
+            let then = after.get_cloned(total) ?? "not run"
+            entries.push("$line\n  before: ${report_result(c)}, after: $then")
+        }
+        total += 1
+    }
+    report_section(
+        mut parts,
+        "The project's own commands",
+        "Run in this order after blood check and blood test, before and after the upgrade. After one that does not pass, the rest are not run.",
+        entries,
+        total,
+        blocks,
+    )
 }
 
 priv fn report_compared_whole(report: Report, command: str, needs_note: bool) -> bool {
@@ -255,7 +309,10 @@ priv fn report_line(text: str) -> str {
 }
 
 priv fn report_name(f: Failure) -> str {
-    let .Some(name) = f.test_name else { return report_line("blood ${f.command}") }
+    let .Some(name) = f.test_name else {
+        if is_verify(f.command) { return report_line(f.command) }
+        return report_line("blood ${f.command}")
+    }
     report_line(name)
 }
 

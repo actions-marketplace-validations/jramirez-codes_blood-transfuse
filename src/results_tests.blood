@@ -436,3 +436,98 @@ test "results: a file over the limit is refused" {
         assert why.starts_with("could not read $path: ")
     }
 }
+
+/// The clean report with the commands `lines` after `test`, before and after the upgrade.
+priv fn results_test_verified(lines: Vec<str>) -> Report {
+    let report = results_test_clean()
+    let fixed = report.commands.clone()
+    report.commands.clear()
+    for i in 0..fixed.len() {
+        report.commands.push(fixed[i].clone())
+        if i != 2 && i != 8 { continue }
+        for line in lines {
+            let phase: Phase = if i == 2 { .Before } else { .After }
+            report.commands.push(results_test_command(phase, "$VERIFY_PREFIX$line"))
+        }
+    }
+    report
+}
+
+/// Sets how the command at `at` ended.
+priv fn results_test_end(mut report: Report, at: u64, exit_code: Option<u64>, ok: bool) {
+    report.commands[at].outcome = if exit_code.is_some() { "exited" } else { "could_not_run" }
+    report.commands[at].output = if exit_code.is_some() { "" } else { VERIFY_SKIPPED.clone() }
+    report.commands[at].exit_code = exit_code
+    report.commands[at].ok = ok
+}
+
+test "results: the project's own commands before and after are accepted" {
+    assert results_test_refused(results_test_verified(["make"])) == ""
+    assert results_test_refused(results_test_verified(["make", "python3 tools/probe.py", "make"])) == ""
+
+    // One after the upgrade fails, so the rest are skipped
+    let report = results_test_verified(["a", "b", "c"])
+    results_test_end(mut report, 12, .Some(1), false)
+    results_test_end(mut report, 13, .None, false)
+    results_test_end(mut report, 14, .None, false)
+    report.status = .NeedsWork
+    report.failures.new.push(Failure { command: "verify: a", detail: "exit 1" })
+    assert results_test_refused(report) == ""
+}
+
+test "results: other lists of the project's own commands are refused" {
+    let wrong = "report.json is not usable: the commands are not the ones an upgrade runs"
+    // With one command, it is at 3 before and at 10 after. With two, they are at 3, 4 and 11, 12.
+    let only_before = results_test_verified(["a"])
+    let _ = only_before.commands.pop()?
+    assert results_test_refused(only_before) == wrong
+
+    let only_after = results_test_clean()
+    only_after.commands.push(results_test_command(.After, "verify: a"))
+    assert results_test_refused(only_after) == wrong
+
+    let order = results_test_verified(["a", "b"])
+    let _ = order.commands.replace(11, results_test_command(.After, "verify: b"))?
+    let _ = order.commands.replace(12, results_test_command(.After, "verify: a"))?
+    assert results_test_refused(order) == wrong
+
+    let other = results_test_verified(["a"])
+    let _ = other.commands.replace(10, results_test_command(.After, "verify: b"))?
+    assert results_test_refused(other) == wrong
+
+    // Before `test`
+    let early = results_test_verified(["a"])
+    let _ = early.commands.replace(2, results_test_command(.Before, "verify: a"))?
+    let _ = early.commands.replace(3, results_test_command(.Before, "test"))?
+    assert results_test_refused(early) == wrong
+
+    // Among the Upgrade ones
+    let upgrade = results_test_verified(["a"])
+    let _ = upgrade.commands.replace(3, results_test_command(.Upgrade, "pkg update"))?
+    let _ = upgrade.commands.replace(4, results_test_command(.Upgrade, "verify: a"))?
+    assert results_test_refused(upgrade) == wrong
+
+    let not_verify = results_test_verified(["a"])
+    let _ = not_verify.commands.replace(10, results_test_command(.After, "a"))?
+    assert results_test_refused(not_verify) == wrong
+
+    assert results_test_refused(results_test_verified([""])) == wrong
+    assert results_test_refused(results_test_verified(["a\nb"])) == wrong
+    assert results_test_refused(results_test_verified(["a\rb"])) == wrong
+}
+
+test "results: a result of an own command that does not fit is refused" {
+    let unfit = "report.json is not usable: a verify command's result does not fit its exit code"
+    let passed = results_test_verified(["a"])
+    results_test_end(mut passed, 10, .Some(1), true)
+    assert results_test_refused(passed) == unfit
+
+    let failed = results_test_verified(["a"])
+    results_test_end(mut failed, 3, .Some(0), false)
+    assert results_test_refused(failed) == unfit
+
+    // It says clean, but a command failed after the upgrade
+    let clean = results_test_verified(["a"])
+    results_test_end(mut clean, 10, .Some(1), false)
+    assert results_test_refused(clean) == "report.json is not usable: its status does not match its contents"
+}
