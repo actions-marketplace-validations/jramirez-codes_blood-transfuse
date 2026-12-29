@@ -149,6 +149,47 @@ priv fn blood(lab: Lab, phase: Phase, program: str, version: str, name: str, wor
     Finished { phase, command: name.clone(), toolchain: version.clone(), ran: move ran }
 }
 
+/// Runs the project's own commands in the copy, in order. After one that doesn't pass, the rest are skipped.
+/// `blood` in them, also when a script calls it, is `program`.
+priv fn verify_in(lab: Lab, phase: Phase, program: str, version: str, commands: Vec<VerifyCommand>) -> Vec<Finished> needs { Runner, std.sys.Stdio } {
+    let env = verify_env(lab.env, program)
+    let done: Vec<Finished> = []
+    let passing = true
+    for command in commands {
+        let name = "${VERIFY_PREFIX}${command.line}"
+        let ran = if passing {
+            std.sys.Stdio.eprintln("Blood $version: $name")
+            let argv = command.words.clone()
+            if argv.get_cloned(0) == .Some("blood") { argv[0] = program.clone() }
+            Runner.run(Request {
+                argv: move argv,
+                cwd: lab.project.clone(),
+                env: .Some(env.clone()),
+                timeout_s: lab.timeout_s,
+            })
+        } else {
+            Ran { outcome: .CouldNotRun(VERIFY_SKIPPED.clone()) }
+        }
+        passing = passing && ran.outcome == .Exited(0)
+        done.push(Finished { phase, command: move name, toolchain: version.clone(), ran: move ran })
+    }
+    done
+}
+
+/// `env` with the folder of `program`, a full path, first in its PATH.
+priv fn verify_env(env: Vec<str>, program: str) -> Vec<str> {
+    let folder: str = std.path.parent(program) ?? "."
+    let all: Vec<str> = []
+    for entry in env {
+        if entry.starts_with("PATH=") {
+            all.push("PATH=$folder:${entry["PATH=".len()..]}")
+        } else {
+            all.push(entry.clone())
+        }
+    }
+    all
+}
+
 priv fn add_failures(mut all: Failures, more: Failures) {
     all.new.append_cloned(more.new)
     all.already_failing.append_cloned(more.already_failing)
@@ -230,6 +271,9 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
 
     let toolchains = options.toolchains ?? std.path.join(work, "toolchains")
     let toolchains = absolute(toolchains)?
+    if !options.verify.is_empty() && toolchains.contains(":") {
+        fail UsageError { message: "the toolchains folder $toolchains has a \":\" in its name, so --verify can't put the compiler on PATH" }
+    }
     let old = ensure_toolchain(toolchains, from)?
     let new = ensure_toolchain(toolchains, to)?
 
@@ -243,6 +287,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     }
     let check_before = blood(lab, .Before, old, report.from, "check", ["check"])
     let test_before = blood(lab, .Before, old, report.from, "test", ["--json", "test"])
+    let verify_before = verify_in(lab, .Before, old, report.from, options.verify)
 
     // In new folders, because the project's code can have changed anything in the old ones, and
     // may even still be running.
@@ -260,7 +305,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
         if !is_already_added(lab.copy, deps, note) { notes.push(note.clone()) }
     }
     let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["--json", "lint", "--fix"])
-    // Before the tests run again, so that no file they write ends up in the patch.
+    // Before the tests and the project's own commands run again, so that no file they write ends up in the patch.
     let changes = try { read_changes(base, start, lab.copy, checkout.prefix)? } catch {
         EngineError { message } => Changes {
             left_out: [ManualWork { message: "the changes could not be read, so the patch is empty: $message" }],
@@ -278,14 +323,21 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
 
     let check_after = blood(lab, .After, new, report.to, "check", ["check"])
     let test_after = blood(lab, .After, new, report.to, "test", ["--json", "test"])
+    let verify_after = verify_in(lab, .After, new, report.to, options.verify)
 
     let compared = if no_baseline(report.from, fetched, check_before.ran, test_before.ran) is .Some(why) {
         report.no_baseline = why.clone()
         let unseen = Ran { outcome: .CouldNotRun(why.clone()) }
         let note = "there is no baseline, so single tests could not be compared: $why"
-        [compare_whole("check", unseen, check_after.ran, ""), compare_whole("test", unseen, test_after.ran, note)]
+        let all: Vec<Comparison> = [compare_whole("check", unseen, check_after.ran, ""), compare_whole("test", unseen, test_after.ran, note)]
+        for f in verify_after { all.push(compare_whole(f.command, unseen, f.ran, "")) }
+        all
     } else {
-        [compare_whole("check", check_before.ran, check_after.ran, ""), compare_tests(test_before.ran, test_after.ran)]
+        let all: Vec<Comparison> = [compare_whole("check", check_before.ran, check_after.ran, ""), compare_tests(test_before.ran, test_after.ran)]
+        for i in 0..verify_after.len() {
+            all.push(compare_whole(verify_after[i].command, verify_before[i].ran, verify_after[i].ran, ""))
+        }
+        all
     }
     for c in compared {
         report.comparisons.push(ComparisonReport { command: c.command.clone(), method: c.method, note: c.note.clone() })
@@ -306,12 +358,12 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     report.advice = grouped.items.clone()
     report.advice_left_out = grouped.left_out
     report.lint_unapplied = lint_unapplied(lint.ran)
-    for f in [
-        move fetch_before, move check_before, move test_before, move update, move fetch, move rewrite, move lint,
-        move check_after, move test_after,
-    ] {
+    for f in [move fetch_before, move check_before, move test_before] { report.commands.push(command_report(f)) }
+    for f in verify_before { report.commands.push(command_report(f)) }
+    for f in [move update, move fetch, move rewrite, move lint, move check_after, move test_after] {
         report.commands.push(command_report(f))
     }
+    for f in verify_after { report.commands.push(command_report(f)) }
     report.status = status_of(report.commands, report.failures, report.pin_held, report.manual_work.len(), report.advice.len())
     write_results(out, changes.patch, report)?
     report
