@@ -86,9 +86,9 @@ priv fn command_report(f: Finished) -> CommandReport {
     }
 }
 
-/// `Clean` needs proof: every step worked, nothing is left to do, and the upgraded project checks
-/// and passes its tests.
-pub fn status_of(commands: Vec<CommandReport>, failures: Failures, pin_held: bool, manual: u64) -> Status {
+/// `Clean` and `CleanWithAdvice` need proof: every step worked, nothing is left to do, and the upgraded
+/// project checks and passes its tests.
+pub fn status_of(commands: Vec<CommandReport>, failures: Failures, pin_held: bool, manual: u64, advice: u64) -> Status {
     if pin_held || manual > 0 || !failures.new.is_empty() || !failures.not_judged.is_empty() { return .NeedsWork }
     let after: u64 = 0
     for c in commands {
@@ -96,7 +96,8 @@ pub fn status_of(commands: Vec<CommandReport>, failures: Failures, pin_held: boo
         if !c.ok { return .NeedsWork }
         if c.phase == .After { after += 1 }
     }
-    if after == 2 { .Clean } else { .NeedsWork }
+    if after != 2 { return .NeedsWork }
+    if advice > 0 { .CleanWithAdvice } else { .Clean }
 }
 
 struct Lab {
@@ -177,7 +178,7 @@ priv fn covering_manifest(copy: str, root: str, path: str) -> Option<str> needs 
     .None
 }
 
-/// Whether all that an item of `blood rewrite` advises is an entry that this run added to the package.blood
+/// Whether all that a note of `blood rewrite` advises is an entry that this run added to the package.blood
 /// that covers its file. Only for the exact words of Blood's migrations: anything else may ask for more.
 priv fn is_already_added(copy: str, deps: DepsStep, item: ManualWork) -> bool needs { std.sys.Fs } {
     for dep in deps.added {
@@ -249,9 +250,9 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     ])
     let deps = if options.add_deps { add_missing_deps(lab, new, report.to)? } else { DepsStep {} }
     // Now, because the project's tests can change its files later.
-    let to_do: Vec<ManualWork> = []
-    for item in manual_work(rewrite.ran, report.to) {
-        if !is_already_added(lab.copy, deps, item) { to_do.push(item.clone()) }
+    let notes: Vec<ManualWork> = []
+    for note in rewrite_notes(rewrite.ran) {
+        if !is_already_added(lab.copy, deps, note) { notes.push(note.clone()) }
     }
     let lint = blood(lab, .Upgrade, new, report.to, "lint --fix", ["--json", "lint", "--fix"])
     // Before the tests run again, so that no file they write ends up in the patch.
@@ -285,7 +286,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
         report.comparisons.push(ComparisonReport { command: c.command.clone(), method: c.method, note: c.note.clone() })
         add_failures(mut report.failures, c.failures)
     }
-    for item in to_do {
+    for item in manual_work(rewrite.ran, report.to) {
         report.manual_work.push(ManualWork {
             path: shorten(item.path, MAX_OUTPUT),
             symbol: shorten(item.symbol, MAX_OUTPUT),
@@ -296,6 +297,9 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     report.added_deps = deps.added.clone()
     for item in deps.manual_work { report.manual_work.push(item.clone()) }
     for item in changes.left_out { report.manual_work.push(item.clone()) }
+    let grouped = group_advice(notes)
+    report.advice = grouped.items.clone()
+    report.advice_left_out = grouped.left_out
     report.lint_unapplied = lint_unapplied(lint.ran)
     for f in [
         move fetch_before, move check_before, move test_before, move update, move fetch, move rewrite, move lint,
@@ -303,7 +307,7 @@ priv fn upgrade_in(work: str, options: Options, checkout: Checkout, out: str) ->
     ] {
         report.commands.push(command_report(f))
     }
-    report.status = status_of(report.commands, report.failures, report.pin_held, report.manual_work.len())
+    report.status = status_of(report.commands, report.failures, report.pin_held, report.manual_work.len(), report.advice.len())
     write_results(out, changes.patch, report)?
     report
 }

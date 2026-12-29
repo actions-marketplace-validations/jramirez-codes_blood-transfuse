@@ -135,6 +135,69 @@ test "results: a status may not claim more than the report shows" {
     assert results_test_refused(fine) == mismatch
 }
 
+test "results: neither clean nor clean_with_advice fits work or failures" {
+    let mismatch = "report.json is not usable: its status does not match its contents"
+    let advised = results_test_clean()
+    advised.advice.push(Advice { symbol: "s", message: "m", count: 2, places: [AdvicePlace { path: "a.blood" }] })
+    assert results_test_refused(advised) == mismatch
+    advised.status = .CleanWithAdvice
+    assert results_test_refused(advised) == ""
+    assert report_json(advised).contains("\"status\": \"clean_with_advice\"")
+    let without = results_test_clean()
+    without.status = .CleanWithAdvice
+    assert results_test_refused(without) == mismatch
+
+    for status in [Status.Clean, Status.CleanWithAdvice] {
+        for kind in 0u64..6 {
+            let hostile = results_test_clean()
+            hostile.status = status
+            if status == .CleanWithAdvice { hostile.advice.push(Advice { message: "m", count: 1 }) }
+            if kind == 0 { hostile.manual_work.push(ManualWork { message: "x" }) }
+            if kind == 1 { hostile.pin_held = true }
+            if kind == 2 { hostile.failures.new.push(Failure { command: "test" }) }
+            if kind == 3 { hostile.failures.not_judged.push(Failure { command: "test" }) }
+            if kind >= 4 {
+                // The rewrite, or the tests after it.
+                let at: u64 = if kind == 4 { 5 } else { 8 }
+                hostile.commands[at].ok = false
+                hostile.commands[at].exit_code = .Some(1)
+            }
+            assert results_test_refused(hostile) == mismatch
+            hostile.status = .NeedsWork
+            assert results_test_refused(hostile) == ""
+        }
+    }
+}
+
+test "results: advice that the engine doesn't write" {
+    // Left out with nothing listed would hide that there is advice.
+    let hidden = results_test_clean()
+    hidden.advice_left_out = 3
+    assert results_test_unusable(results_test_refused(hidden))
+    let many = results_test_clean()
+    many.status = .CleanWithAdvice
+    for _ in 0..500 { many.advice.push(Advice { message: "m", count: 1 }) }
+    many.advice_left_out = std.u64.MAX
+    assert results_test_refused(many) == ""
+    many.advice.push(Advice { message: "m", count: 1 })
+    assert results_test_unusable(results_test_refused(many))
+
+    let place = AdvicePlace { path: "a" }
+    for item in [
+        Advice { message: "", count: 1 }, Advice { message: "m", count: 0 },
+        Advice { message: "m", count: 1, places: [place.clone(), place.clone()] },
+        Advice { message: "m", count: 9, places: [place.clone() for _ in 0..6] },
+    ] {
+        let odd = results_test_clean()
+        odd.status = .CleanWithAdvice
+        odd.advice.push(item.clone())
+        assert results_test_refused(odd) == "report.json is not usable: an advice item is not one that an upgrade gives"
+    }
+    let current = results_test_current()
+    current.advice.push(Advice { message: "m", count: 1 })
+    assert results_test_refused(current) == "report.json is not usable: it says up_to_date, but lists work"
+}
+
 test "results: the commands and their outcomes" {
     let wrong = "report.json is not usable: the commands are not the ones an upgrade runs"
     let missing = results_test_clean()

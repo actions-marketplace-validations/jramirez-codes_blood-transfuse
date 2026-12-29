@@ -498,13 +498,19 @@ test "deps: advice of the rewrite to add an entry that was added is dropped, all
         on(b, "0.0.10", "rewrite", "while read -r line; do printf '%s\\n' \"$$line\"; done < \"$$here/notes\"")?
         let report = run_upgrade(b.options)?
         assert deps_shown(report) == "tools/a/package.blood:toml:DepList.Deps"
-        let from_rewrite: Vec<ManualWork> = []
-        for item in report.manual_work { if item.path != "tools/package.lock" { from_rewrite.push(item.clone()) } }
-        assert from_rewrite.len() == 10 && from_rewrite[0].message == more
-        for item in from_rewrite { assert item.path != "a/x/y.blood" || item.message != toml }
+        assert report.advice.len() == 5 && report.advice[0].message == more
+        let given: u64 = 0
+        for item in report.advice {
+            given += item.count
+            if item.message != toml { continue }
+            assert item.count == 6
+            for place in item.places { assert place.path != "a/x/y.blood" }
+        }
+        assert given == 10
 
         // Without the step nothing is dropped.
         b.options.add_deps = false
-        assert run_upgrade(b.options)?.manual_work.len() >= 11
+        let all = run_upgrade(b.options)?
+        assert all.advice.len() == 5 && all.advice[0].message == toml && all.advice[0].count == 7
     }
 }

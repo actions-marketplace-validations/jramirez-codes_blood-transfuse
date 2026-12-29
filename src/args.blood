@@ -46,7 +46,8 @@ pub const HELP: str = """
 
       --results DIR      the --out folder of the run to publish (default: .blood-transfuse)
 
-    Exit status: 0 finished (report.json says up_to_date, clean or needs_work), 1 the engine failed, 2 wrong usage.
+    Exit status: 0 finished (report.json says up_to_date, clean, clean_with_advice or needs_work), 1 the engine
+    failed, 2 wrong usage.
 
     """
 

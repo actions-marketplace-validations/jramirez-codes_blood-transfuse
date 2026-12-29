@@ -48,7 +48,10 @@ Action only downloads its prebuilt binary and runs it.
 5. `blood check` and `blood test` again. Sort failures into new, already failing and fixed. What failed
    before and now stops at loading packages is "not judged".
    A timeout or a tool that could not run is "not judged", never a pass.
-6. Write a patch, a JSON report and a PR body.
+6. Write a patch, a JSON report and a PR body. The status is `up_to_date`, `clean`, `clean_with_advice` or
+   `needs_work`. The `notes` of `blood rewrite` are advice: grouped by symbol and message, and never a reason for
+   `needs_work`. `blocked*`, `skipped*`, `deferred`, a held pin, files left out of the patch, refused dependency
+   entries and anything unclear are manual work, and mean `needs_work`. With advice it is never plain `clean`.
 
 ## Facts about Blood (0.0.26)
 - Set `BLOOD_TOOLCHAIN=local` and `BLOOD_TOOLCHAIN_AUTO=0`, so the compiler that was started is

@@ -41,6 +41,12 @@ priv fn report_full(text: str) -> Report {
     report.manual_work.push(
         ManualWork { path: text.clone(), line: 3, column: 7, symbol: text.clone(), message: text.clone() },
     )
+    report.advice.push(Advice {
+        symbol: text.clone(),
+        message: text.clone(),
+        count: 9,
+        places: [AdvicePlace { path: text.clone(), line: 3, column: 7 }],
+    })
     report
 }
 
@@ -106,7 +112,7 @@ test "report: the JSON has the types' keys and values" {
     for key in [
         "from", "to", "project", "pin_held", "commands", "command", "toolchain", "outcome", "duration_ms",
         "output", "comparisons", "failures", "new", "already_failing", "fixed", "not_judged", "detail",
-        "manual_work", "no_baseline",
+        "manual_work", "no_baseline", "advice", "advice_left_out",
     ] {
         assert json.contains("\"$key\":")
     }
@@ -291,6 +297,43 @@ test "report: a project without tests doesn't claim that tests pass" {
     assert body.contains("It has no tests.") && !body.contains("tests pass")
 }
 
+test "report: advice is said near the top, and that checks and tests pass" {
+    let report = report_sample(.CleanWithAdvice)
+    let places = [AdvicePlace { path: "a.blood", line: i + 1, column: 2 } for i in 0u64..5]
+    report.advice.push(Advice { symbol: "std.x", message: "now fails", count: 1672, places: places.clone() })
+    report.advice.push(Advice { message: "twice", count: 2, places: [places[0].clone(), places[1].clone()] })
+    report.advice.push(Advice { message: "once", count: 1, places: [places[0].clone()] })
+    report.advice.push(Advice { message: "nowhere", count: 3 })
+    let body = pr_body(report)
+    assert body.starts_with("Upgrades Blood from 0.0.25 to 0.0.26.\n\nThe project checks and its tests pass with the new compiler. **There is advice to read before merging**, because behaviour can change without a failing test.\n\n")
+    assert body.contains("### Advice to read (4)\n\n")
+    assert body.contains("```text\nstd.x: now fails\n  1672 times, such as a.blood:1:2, a.blood:2:2, a.blood:3:2\ntwice\n  2 times, a.blood:1:2, a.blood:2:2\nonce\n  a.blood:1:2\nnowhere\n  3 times\n```")
+    assert !body.contains("needs work") && !body.contains("Left to do by hand") && !body.contains("did not fit")
+
+    report.advice_left_out = 7
+    for _ in 0..20 { report.advice.push(Advice { message: "more", count: 1 }) }
+    let long = pr_body(report)
+    assert long.contains(" 7 more did not fit in report.json.") && long.contains("\nand 4 more in report.json\n```")
+
+    report.commands.push(report_command(.After, "test", "exited", .Some(2), "no tests"))
+    let untested = pr_body(report)
+    assert untested.contains("It has no tests. **There is advice to read") && !untested.contains("tests pass")
+}
+
+test "report: the list of advice gives way before the other lists do" {
+    let report = report_sample(.NeedsWork)
+    let long = "m".repeat(300)
+    for i in 0u64..20 {
+        report.failures.new.push(report_failure("t$i", "d".repeat(1500)))
+        report.failures.not_judged.push(report_failure("u$i", long))
+        report.manual_work.push(ManualWork { path: long.clone(), message: long.clone() })
+        report.advice.push(Advice { symbol: long.clone(), message: long.clone(), count: 1 })
+    }
+    let body = pr_body(report)
+    assert body.len() <= 60000 && body.contains("### Advice to read (20)") && body.contains("  dddd")
+    assert body.contains("may need a change.\n\nSee report.json.")
+}
+
 test "report: needs work shows every section in order" {
     let body = pr_body(report_full("oops"))
     let at: u64 = 0
@@ -309,6 +352,8 @@ test "report: needs work shows every section in order" {
         "### Already failing before (1)\n\n```text\noops\n```",
         "### Fixed (1)",
         "### Left to do by hand (1)\n\n```text\noops:3:7 oops: oops\n```",
+        "### Advice to read (1)\n\nWhat blood rewrite notes",
+        "```text\noops: oops\n  9 times, such as oops:3:7\n```",
         "### Upgrade steps that failed\n\n```text\nblood pkg update\n  oops\nblood oops\n  oops\n```",
         "Single tests could not be compared",
         "Everything else is in report.json.",

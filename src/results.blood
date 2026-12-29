@@ -64,6 +64,18 @@ priv fn results_check_commands(commands: Vec<CommandReport>) fails { EngineError
     }
 }
 
+/// Refuses advice that the engine doesn't write, such as items that were left out with none listed.
+priv fn results_check_advice(advice: Vec<Advice>, left_out: u64) fails { EngineError } {
+    if advice.len() > ADVICE_ITEMS || left_out > 0 && advice.len() < ADVICE_ITEMS {
+        fail results_unusable("the number of advice items is not one that an upgrade gives")
+    }
+    for item in advice {
+        if item.message.is_empty() || item.count == 0 || item.places.len() > ADVICE_PLACES || item.places.len() > item.count {
+            fail results_unusable("an advice item is not one that an upgrade gives")
+        }
+    }
+}
+
 /// Reads the text of a `report.json` strictly.
 pub fn parse_report(text: str) -> Report fails { EngineError } {
     let report: Report = try { std.json.decode<Report>(text)? } catch {
@@ -82,12 +94,13 @@ pub fn parse_report(text: str) -> Report fails { EngineError } {
     }
     let from = results_version(report.from, "from")?
     let to = results_version(report.to, "to")?
+    results_check_advice(report.advice, report.advice_left_out)?
     let failures = report.failures
     if report.status == .UpToDate {
         if from < to { fail results_unusable("it says up_to_date, but `from` is older than `to`") }
         if !report.commands.is_empty() || why != "" || report.lock_renewed || !report.comparisons.is_empty() || !report.manual_work.is_empty() || !report.added_deps.is_empty()
             || !failures.new.is_empty() || !failures.already_failing.is_empty() || !failures.fixed.is_empty()
-            || !failures.not_judged.is_empty() {
+            || !failures.not_judged.is_empty() || !report.advice.is_empty() {
             fail results_unusable("it says up_to_date, but lists work")
         }
     } else {
@@ -99,7 +112,7 @@ pub fn parse_report(text: str) -> Report fails { EngineError } {
         if report.lock_renewed && (report.commands[0].ok || report.commands[0].outcome != "exited") {
             fail results_unusable("it says that package.lock was renewed, but the first fetch does not call for it")
         }
-        if status_of(report.commands, failures, report.pin_held, report.manual_work.len()) != report.status {
+        if status_of(report.commands, failures, report.pin_held, report.manual_work.len(), report.advice.len()) != report.status {
             fail results_unusable("its status does not match its contents")
         }
     }

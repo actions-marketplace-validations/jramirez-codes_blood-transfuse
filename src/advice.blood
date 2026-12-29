@@ -1,0 +1,76 @@
+namespace transfuse
+
+/// The most items of advice in a report.
+const ADVICE_ITEMS: u64 = 500
+
+/// The most places an item of advice names. Its count is of all of them.
+const ADVICE_PLACES: u64 = 5
+
+pub struct GroupedAdvice {
+    pub items: Vec<Advice> = []
+    /// How many items were left out, because there were more than `ADVICE_ITEMS`.
+    pub left_out: u64 = 0
+}
+
+/// The notes with one symbol and message.
+@derive(Copy)
+priv struct AdviceGroup {
+    /// The first of its notes.
+    first: u64
+    /// Where its notes start in the sorted order.
+    start: u64
+    count: u64
+    /// How many items its symbol has before this one.
+    turn: u64 = 0
+}
+
+/// Puts notes with the same symbol and message together. Every symbol gets its first item before any
+/// gets its second, so one with many different messages can't push the others over the limit.
+pub fn group_advice(notes: Vec<ManualWork>) -> GroupedAdvice {
+    // Sorted, not hashed: the text is untrusted.
+    let order: Vec<u64> = [i for i in 0..notes.len()]
+    order.sort_by { a, b =>
+        std.text.cmp(notes[a].symbol, notes[b].symbol).then(std.text.cmp(notes[a].message, notes[b].message)).then(a.cmp(b))
+    }
+    let groups: Vec<AdviceGroup> = []
+    for at in 0..order.len() {
+        let note = order[at]
+        if groups.len() > 0 {
+            let last = groups.len() - 1
+            let first = groups[last].first
+            if notes[first].symbol == notes[note].symbol && notes[first].message == notes[note].message {
+                groups[last].count += 1
+                continue
+            }
+        }
+        groups.push(AdviceGroup { first: note, start: at, count: 1 })
+    }
+
+    groups.sort_by { a, b => std.text.cmp(notes[a.first].symbol, notes[b.first].symbol).then(a.first.cmp(b.first)) }
+    for i in 0..groups.len() {
+        if i > 0 && notes[groups[i].first].symbol == notes[groups[i - 1].first].symbol {
+            groups[i].turn = groups[i - 1].turn + 1
+        }
+    }
+    groups.sort_by { a, b => a.turn.cmp(b.turn).then(a.first.cmp(b.first)) }
+
+    let left_out = if groups.len() > ADVICE_ITEMS { groups.len() - ADVICE_ITEMS } else { 0 }
+    groups.truncate(ADVICE_ITEMS)
+    let items: Vec<Advice> = []
+    for group in groups {
+        let places: Vec<AdvicePlace> = []
+        for at in group.start..group.start + group.count {
+            if places.len() == ADVICE_PLACES { break }
+            let note: view ManualWork = notes[order[at]]
+            if note.path.is_empty() { continue }
+            places.push(AdvicePlace { path: shorten(note.path, MAX_OUTPUT), line: note.line, column: note.column })
+        }
+        items.push(Advice {
+            symbol: shorten(notes[group.first].symbol, MAX_OUTPUT),
+            message: shorten(notes[group.first].message, MAX_OUTPUT),
+            count: group.count,
+            places,
+        })
+    }
+    GroupedAdvice { items, left_out }
+}

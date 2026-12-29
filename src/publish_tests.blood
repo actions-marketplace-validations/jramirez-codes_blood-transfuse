@@ -245,6 +245,8 @@ priv fn commit_as_person(b: Bench, words: Vec<str>) needs { Runner, std.sys.Fs }
 }
 
 const TITLE: str = "Upgrade Blood from 0.0.9 to 0.0.10"
+/// A rewrite that did everything and gives advice.
+const ADVISED: str = r#"move_pin; echo '{"ok":true,"notes":[{"path":"app.blood","line":3,"symbol":"std.x","message":"m"}]}'"#
 const OPENED: str = "Opened pull request #7. It is ready for review."
 
 test "publish: a clean upgrade opens one pull request, and the next runs update it" {
@@ -323,6 +325,60 @@ test "publish: another result for the same commit is news" {
             assert publish(b)? == "Pull request #7 is up to date already."
             assert writes(b) == ""
         }
+    }
+}
+
+test "publish: advice alone opens a ready pull request" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "rewrite", ADVISED)?
+        upgraded(b)?
+        assert publish(b)? == "Opened pull request #7. It is ready for review, with advice to read."
+        let made = newest(b)?
+        assert !made.draft && made.body.contains("**There is advice to read before merging**")
+        let marker = Marker { from: "0.0.9", to: "0.0.10", status: "clean_with_advice", commit: bot_commit(b) }
+        assert find_marker(made.body) == .Some(marker)
+        assert publish(b)? == "Pull request #7 is up to date already."
+    }
+}
+
+test "publish: an old pull request that says needs_work moves to the new status" {
+    provide { PublishTest } {
+        let t = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        on(b, "0.0.10", "rewrite", ADVISED)?
+        upgraded(b)?
+        let _ = publish(b)?
+        let made = newest(b)?
+        let first = bot_commit(b)
+        let old = made.body.replace("status=clean_with_advice ", "status=needs_work ").replace("**There is advice", "**This needs work")
+        // A draft, one that a person marked as ready, and one from an update that failed half-way.
+        let cases: Vec<(bool, str, str)> = [
+            (true, old.clone(), "text ready text"), (false, old.clone(), "text"),
+            (true, old.replace("commit=$first", "commit=unfinished"), "text ready text"),
+        ]
+        for (draft, body, wrote) in cases {
+            change_newest(b, Pull { draft, body: body.clone(), ..made.clone() })
+            let _ = writes(b)
+            assert publish(b)? == "Updated pull request #7. It is ready for review, with advice to read."
+            assert writes(b) == wrote && bot_commit(b) == first
+            assert !newest(b)?.draft && newest(b)?.body == made.body
+            assert publish(b)? == "Pull request #7 is up to date already."
+        }
+        // Also with a new commit, and back again.
+        change_newest(b, Pull { draft: true, body: old.clone(), ..made.clone() })
+        move_main(b, "one")?
+        upgraded(b)?
+        let _ = writes(b)
+        assert publish(b)? == "Updated pull request #7. It is ready for review, with advice to read."
+        assert writes(b) == "push text ready text" && !newest(b)?.draft
+        on(b, "0.0.10", "check", "exit 1")?
+        upgraded(b)?
+        assert publish(b)? == "Updated pull request #7. It needs work, so it is a draft."
+        assert newest(b)?.draft && newest(b)?.body.contains(" status=needs_work ")
     }
 }
 

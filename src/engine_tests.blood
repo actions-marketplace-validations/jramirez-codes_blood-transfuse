@@ -239,7 +239,37 @@ test "engine: a held pin needs work" {
         let report = run_upgrade(b.options)?
         assert report.pin_held
         assert report.status == .NeedsWork
-        assert report.manual_work.len() == 1 && report.manual_work[0].message == "do it"
+        // The pin alone makes it unfinished, not the advice.
+        assert report.manual_work.is_empty()
+        assert report.advice.len() == 1 && report.advice[0].message == "do it"
+    }
+}
+
+test "engine: notes are advice, everything else that is left needs work" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = bench(t.path(), "", PACKAGE)?
+        let note = "\"notes\":[{\"path\":\"app.blood\",\"line\":3,\"symbol\":\"std.x\",\"message\":\"m\"}]"
+        let cases: Vec<(str, Status, u64)> = [
+            (note.clone(), .CleanWithAdvice, 0),
+            ("$note,\"blocked\":[\"b\"]", .NeedsWork, 1),
+            ("$note,\"skipped\":[\"b\"]", .NeedsWork, 1),
+            ("$note,\"deferred\":[\"b\"]", .NeedsWork, 1),
+            ("\"notes\":[{}]", .NeedsWork, 1),
+            ("\"notes\":[]", .Clean, 0),
+        ]
+        for (fields, status, manual) in cases {
+            on(b, "0.0.10", "rewrite", "move_pin; echo '{\"ok\":true,$fields}'")?
+            let report = run_upgrade(b.options)?
+            assert report.status == status && report.manual_work.len() == manual
+            // The other job reads the same.
+            assert parse_report(result(b, "report.json")?)?.status == status
+        }
+        on(b, "0.0.10", "rewrite", "move_pin; echo '{\"ok\":true,$note}'")?
+        on(b, "0.0.10", "test", "tests '\"Failed\"'")?
+        let failing = run_upgrade(b.options)?
+        assert failing.status == .NeedsWork && failing.advice.len() == 1
     }
 }
 
