@@ -1,12 +1,121 @@
 namespace transfuse
 
+/// What `blood pkg fetch` says when a project has no package.lock.
+const BASELINE_NO_LOCK: str = "pkg: manifest missing: package.lock"
+
 /// Whether `blood pkg fetch` only failed because the project has no package.lock, so there is
 /// nothing to fetch.
 pub fn nothing_to_fetch(ran: Ran) -> bool {
+    let .Exited(code) = ran.outcome else { return false }
+    if code == 0 {
+        return false
+    }
+    let errors = std.text.from_utf8_lossy(ran.stderr)
+    for line in errors.split("\n") {
+        if line.trim() == BASELINE_NO_LOCK {
+            return true
+        }
+    }
     false
 }
 
 /// Why the runs with the old compiler, Blood `version`, say nothing about the code, in one line.
 pub fn no_baseline(version: str, fetch: Ran, check: Ran, tests: Ran) -> Option<str> {
+    if fetch.outcome != .Exited(0) && !nothing_to_fetch(fetch) {
+        let command = "blood pkg fetch with Blood $version"
+        let said = match fetch.outcome {
+            .Exited(code) => "$command failed: ${baseline_fetch_line(fetch, code)}",
+            .Signalled(number) => "$command was stopped by signal $number",
+            .TimedOut => "$command timed out",
+            .CouldNotRun(why) => "$command could not run: $why",
+        }
+        return .Some(baseline_one_line(said))
+    }
+    if baseline_check(check) is .Some(line) {
+        return .Some(baseline_one_line("blood check with Blood $version stopped before the code: $line"))
+    }
+    if baseline_tests(tests) is .Some(line) {
+        return .Some(baseline_one_line("blood test with Blood $version stopped before the code: $line"))
+    }
     .None
+}
+
+priv fn baseline_one_line(text: str) -> str {
+    judge_cut(text.replace("\r", " ").replace("\n", " "))
+}
+
+/// The line without a leading `error: ` or `pkg: `, only one of them.
+priv fn baseline_unprefixed(line: str) -> str {
+    for prefix in ["error: ", "pkg: "] {
+        if line.starts_with(prefix) {
+            return line[prefix.len()..line.len()].clone()
+        }
+    }
+    line.clone()
+}
+
+/// The first line that is about loading packages. Quoted source lines don't count.
+priv fn baseline_line(text: str) -> Option<str> {
+    for raw in text.split("\n") {
+        if raw.is_empty() || raw.starts_with(" ") || raw.starts_with("[") {
+            continue
+        }
+        let first = raw.byte(0)
+        if first >= '0' && first <= '9' {
+            continue
+        }
+        let line = baseline_unprefixed(raw.trim())
+        if line.starts_with("package.lock:") || line.contains("run blood pkg ") {
+            return .Some(move line)
+        }
+    }
+    .None
+}
+
+priv fn baseline_check(ran: Ran) -> Option<str> {
+    let .Exited(code) = ran.outcome else { return .None }
+    if code == 0 {
+        return .None
+    }
+    if baseline_line(std.text.from_utf8_lossy(ran.stderr)) is .Some(line) {
+        return .Some(line.clone())
+    }
+    baseline_line(std.text.from_utf8_lossy(ran.stdout))
+}
+
+priv fn baseline_tests(ran: Ran) -> Option<str> {
+    let .Exited(code) = ran.outcome else { return .None }
+    if code == 0 {
+        return .None
+    }
+    let .Some(report) = judge_report(ran) else { return baseline_check(ran) }
+    if !report.choices.is_empty() {
+        return .None
+    }
+    for refusal in report.refusals {
+        if baseline_line(refusal.why) is .Some(line) {
+            return .Some(line.clone())
+        }
+    }
+    baseline_line(std.text.from_utf8_lossy(ran.stderr))
+}
+
+/// What a failed `blood pkg fetch` said, in one of its lines.
+priv fn baseline_fetch_line(ran: Ran, code: u64) -> str {
+    let errors = std.text.from_utf8_lossy(ran.stderr)
+    for raw in errors.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("pkg: ") || line.starts_with("error: ") {
+            return baseline_unprefixed(line)
+        }
+    }
+    for text in [errors.clone(), std.text.from_utf8_lossy(ran.stdout)] {
+        for raw in text.split("\n") {
+            let line = raw.trim()
+            if line != "" {
+                return line.clone()
+            }
+        }
+    }
+    "exit code $code"
 }
