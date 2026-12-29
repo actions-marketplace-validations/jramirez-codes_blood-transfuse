@@ -1,28 +1,455 @@
 namespace transfuse
 
+/// The longest a failure's detail may be, in bytes.
+const JUDGE_DETAIL_BYTES: u64 = 4000
+
+/// The most items `manual_work` returns.
+const JUDGE_MANUAL_ITEMS: u64 = 500
+
+@derive(std.Json)
+priv struct JudgeObservation {
+    stop: str
+    detail: str
+}
+
+@derive(std.Json)
+priv struct JudgeChoice {
+    name: str
+    refusal: str
+    observation: Option<JudgeObservation>
+}
+
+@derive(std.Json)
+priv struct JudgeRefusal {
+    name: str
+    why: str
+}
+
+/// What is read of the report `blood --json test` prints.
+@derive(std.Json)
+priv struct JudgeReport {
+    choices: Vec<JudgeChoice>
+    refusals: Vec<JudgeRefusal>
+    picked: u64
+    passed: u64
+    failed: u64
+    skipped: u64
+    refused: u64
+    omitted: u64
+    exit_code: u64
+}
+
+@derive(Copy, Eq)
+priv enum JudgeState {
+    Passed
+    Failed
+    Unknown
+}
+
+/// What a whole run says about the project.
+@derive(Copy, Eq)
+priv enum JudgeVerdict {
+    Good
+    Bad
+    Unknown
+}
+
+priv struct JudgeCase {
+    name: str
+    state: JudgeState
+    detail: str
+}
+
+/// Where a name is in a list. Test names are untrusted, so they are sorted, not hashed.
+priv struct JudgeKey {
+    name: str
+    at: u64
+}
+
+/// The tests of one run, in its order, and their names sorted.
+priv struct JudgeRun {
+    cases: Vec<JudgeCase>
+    index: Vec<JudgeKey>
+}
+
+/// Why the single tests of a run can't be told apart.
+priv struct JudgeUnreadable {
+    reason: str
+}
+
 /// Compares two runs of a `blood` command by their whole result. `note` says why, or is "".
 pub fn compare_whole(command: str, before: Ran, after: Ran, note: str) -> Comparison {
-    let _ = before.duration_ms + after.duration_ms
-    Comparison { command: command.clone(), method: .WholeCommand, note: note.clone(), failures: Failures {} }
+    let failures = Failures {}
+    let old = judge_verdict(command, before)
+    match judge_verdict(command, after) {
+        .Good => {
+            if old == .Bad {
+                failures.fixed.push(judge_failure(command, .None, judge_output(command, before)))
+            }
+        },
+        .Bad => {
+            match old {
+                .Good => failures.new.push(judge_failure(command, .None, judge_output(command, after))),
+                .Bad => failures.already_failing.push(judge_failure(command, .None, judge_output(command, after))),
+                .Unknown => {
+                    let why = judge_why(before.outcome)
+                    let detail = "it fails with the new compiler, and with the old compiler: $why"
+                    failures.not_judged.push(judge_failure(command, .None, detail))
+                },
+            }
+        },
+        .Unknown => {
+            let why = judge_why(after.outcome)
+            failures.not_judged.push(judge_failure(command, .None, "with the new compiler: $why"))
+        },
+    }
+    Comparison { command: command.clone(), method: .WholeCommand, note: note.clone(), failures }
 }
 
 /// Compares two runs of `blood --json test`, test by test where that is certain.
 pub fn compare_tests(before: Ran, after: Ran) -> Comparison {
-    compare_whole("test", before, after, "")
+    if !judge_finished(before) || !judge_finished(after) {
+        return compare_whole("test", before, after, "a run did not finish, so single tests could not be compared")
+    }
+    try {
+        let new = judge_read(after)?
+        try {
+            judge_by_test(judge_read(before)?, new)
+        } catch {
+            JudgeUnreadable { reason } => compare_whole("test", before, after, "with the old compiler, $reason"),
+        }
+    } catch {
+        JudgeUnreadable { reason } => compare_whole("test", before, after, "with the new compiler, $reason"),
+    }
 }
 
 /// Whether a run of `blood --json test` only found that the project has no tests.
 pub fn has_no_tests(ran: Ran) -> bool {
-    ran.duration_ms == 1
+    if !(ran.outcome is .Exited(_)) {
+        return false
+    }
+    let .Some(report) = judge_report(ran) else { return false }
+    report.choices.is_empty() && report.refusals.len() == 1 && judge_is_no_tests(report.refusals[0])
 }
 
 /// A run of `blood --json test` as short text for people, instead of its JSON.
 pub fn readable_test_output(ran: Ran) -> str {
-    std.text.from_utf8_lossy(ran.stdout)
+    let .Some(report) = judge_report(ran) else {
+        let text = std.text.from_utf8_lossy(ran.stderr)
+        text.push(std.text.from_utf8_lossy(ran.stdout))
+        return text
+    }
+    let text = "passed=${report.passed} failed=${report.failed} skipped=${report.skipped} refused=${report.refused}"
+    for choice in report.choices {
+        let case = judge_case(choice)
+        if case.state == .Passed {
+            continue
+        }
+        let word = if choice.refusal != "" {
+            "refused"
+        } else {
+            match choice.observation {
+                .Some(seen) => std.text.lower(seen.stop),
+                .None => "unknown",
+            }
+        }
+        text.push("\n${case.name}: $word")
+        let detail = case.detail.trim()
+        if detail != "" {
+            text.push("\n$detail")
+        }
+    }
+    let names = judge_index([choice.name.clone() for choice in report.choices])
+    for refusal in report.refusals {
+        if judge_find(names, refusal.name) is .None {
+            text.push("\n${refusal.why.trim()}")
+        }
+    }
+    text
 }
 
 /// What a run of `blood --json rewrite` left to do by hand.
 pub fn manual_work(ran: Ran) -> Vec<ManualWork> {
-    let _ = ran.duration_ms
-    []
+    if !(ran.outcome is .Exited(_)) {
+        return [judge_note("blood rewrite did not finish, so its changes may be incomplete")]
+    }
+    let parsed: Option<std.json.Value> = judge_json(ran.stdout)
+    let result = match move parsed {
+        .Some(value) if value.is_object() => value,
+        _ => {
+            if ran.outcome == .Exited(0) && std.text.from_utf8_lossy(ran.stdout).trim() == "" {
+                return []
+            }
+            return [judge_note("blood rewrite gave no readable result, so check its changes by hand")]
+        },
+    }
+    let work: Vec<ManualWork> = []
+    // First, so that the limit can't drop it.
+    if result.get_view("ok") is .Some(ok) && (ok.as_bool() ?? true) == false {
+        let why = judge_text(result, "message") ?? judge_text(result, "error") ?? "no reason given"
+        work.push(judge_note("blood rewrite failed: $why"))
+    }
+    if result.get_view("notes") is .Some(notes) {
+        for i in 0..notes.len() {
+            if work.len() >= JUDGE_MANUAL_ITEMS {
+                break
+            }
+            if notes.at_view(i) is .Some(element) {
+                work.push(judge_item(element, ""))
+            }
+        }
+    }
+    for list in ["blocked", "blocked_callers", "skipped", "skipped_busy", "skipped_fns", "deferred"] {
+        if result.get_view(list) is .Some(elements) && elements.is_array() {
+            let prefix = "${list.replace("_", " ")}: "
+            for i in 0..elements.len() {
+                if work.len() >= JUDGE_MANUAL_ITEMS {
+                    break
+                }
+                if elements.at_view(i) is .Some(element) {
+                    let item = judge_item(element, prefix)
+                    // Only an element of `notes` may be left without a message.
+                    if item.message == prefix {
+                        item.message.push(element.encode())
+                    }
+                    work.push(move item)
+                }
+            }
+        }
+    }
+    work
+}
+
+/// One element of a list in the rewrite result. `prefix` goes in front of its message.
+priv fn judge_item(element: std.json.Value, prefix: str) -> ManualWork {
+    let message = prefix.clone()
+    if element.as_str() is .Some(text) {
+        message.push(text)
+        return judge_note(message)
+    }
+    message.push(judge_text(element, "message") ?? judge_text(element, "why") ?? judge_text(element, "reason") ?? "")
+    ManualWork {
+        path: judge_text(element, "path") ?? "",
+        line: judge_number(element, "line"),
+        column: judge_number(element, "col"),
+        symbol: judge_text(element, "symbol") ?? "",
+        message,
+    }
+}
+
+priv fn judge_note(message: str) -> ManualWork {
+    ManualWork { message: message.clone() }
+}
+
+priv fn judge_text(object: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = object.get_view(key) else { return .None }
+    value.as_str()
+}
+
+priv fn judge_number(object: std.json.Value, key: str) -> u64 {
+    let .Some(value) = object.get_view(key) else { return 0 }
+    value.as_u64() ?? 0
+}
+
+priv fn judge_json(bytes: [u8]) -> Option<std.json.Value> {
+    if !std.bytes.is_valid_utf8(bytes) {
+        return .None
+    }
+    try {
+        .Some(std.json.Value.parse_bytes(bytes)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn judge_report(ran: Ran) -> Option<JudgeReport> {
+    if !std.bytes.is_valid_utf8(ran.stdout) {
+        return .None
+    }
+    try {
+        let report: JudgeReport = std.json.decode_bytes(ran.stdout)?
+        .Some(move report)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn judge_is_no_tests(refusal: JudgeRefusal) -> bool {
+    refusal.name == "" && refusal.why == "no matching tests"
+}
+
+priv fn judge_case(choice: JudgeChoice) -> JudgeCase {
+    let state: JudgeState = .Unknown
+    let detail = ""
+    if choice.observation is .Some(seen) {
+        if seen.stop == "Complete" {
+            state = .Passed
+        } else if seen.stop == "Failed" {
+            state = .Failed
+        }
+        detail = seen.detail.clone()
+    }
+    if choice.refusal != "" {
+        state = .Failed
+        detail = choice.refusal.clone()
+    }
+    JudgeCase { name: choice.name.clone(), state, detail }
+}
+
+priv fn judge_index(names: Vec<str>) -> Vec<JudgeKey> {
+    let index: Vec<JudgeKey> = []
+    for i in 0..names.len() {
+        index.push(JudgeKey { name: names[i].clone(), at: i })
+    }
+    index.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    index
+}
+
+priv fn judge_find(index: Vec<JudgeKey>, name: str) -> Option<u64> {
+    loop (low: u64 = 0, high: u64 = index.len()) {
+        if low >= high {
+            break .None
+        }
+        let middle = low + (high - low) / 2
+        match std.text.cmp(index[middle].name, name) {
+            .Less => continue(middle + 1, high),
+            .Greater => continue(low, middle),
+            .Equal => break .Some(index[middle].at),
+        }
+    }
+}
+
+/// The tests of a run that exited.
+priv fn judge_read(ran: Ran) -> JudgeRun fails { JudgeUnreadable } {
+    let .Some(report) = judge_report(ran) else {
+        fail JudgeUnreadable { reason: "its output could not be read test by test" }
+    }
+    let cases: Vec<JudgeCase> = []
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for choice in report.choices {
+        let case = judge_case(choice)
+        if case.state == .Passed {
+            passed += 1
+        }
+        if choice.observation is .Some(seen) && seen.stop != "Complete" {
+            failed += 1
+        }
+        cases.push(move case)
+    }
+    let index = judge_index([case.name.clone() for case in cases])
+    for i in 1..index.len() {
+        if index[i - 1].name == index[i].name {
+            fail JudgeUnreadable { reason: "two tests have the same name" }
+        }
+    }
+    let exit_matches = ran.outcome == .Exited(report.exit_code)
+    if report.omitted != 0 || report.picked != report.choices.len() || report.passed != passed || report.failed != failed || report.refused != report.refusals.len() || !exit_matches {
+        fail JudgeUnreadable { reason: "the counts in its output do not add up" }
+    }
+    for refusal in report.refusals {
+        if !judge_is_no_tests(refusal) && judge_find(index, refusal.name) is .None {
+            fail JudgeUnreadable { reason: "the tests could not be loaded" }
+        }
+    }
+    JudgeRun { cases, index }
+}
+
+priv fn judge_by_test(old: JudgeRun, new: JudgeRun) -> Comparison {
+    let failures = Failures {}
+    for case in new.cases {
+        let before: Option<u64> = judge_find(old.index, case.name)
+        let was: Option<JudgeState> = match before {
+            .Some(i) => .Some(old.cases[i].state),
+            .None => .None,
+        }
+        match case.state {
+            .Passed => {
+                if before is .Some(i) && old.cases[i].state == .Failed {
+                    failures.fixed.push(judge_test_failure(case.name, old.cases[i].detail))
+                }
+            },
+            .Failed => {
+                match was {
+                    .Some(.Failed) => failures.already_failing.push(judge_test_failure(case.name, case.detail)),
+                    .Some(.Unknown) => {
+                        let detail = "it timed out or was not finished with the old compiler, and fails with the new one: ${case.detail}"
+                        failures.not_judged.push(judge_test_failure(case.name, detail))
+                    },
+                    _ => failures.new.push(judge_test_failure(case.name, case.detail)),
+                }
+            },
+            .Unknown => failures.not_judged.push(judge_test_failure(case.name, case.detail)),
+        }
+    }
+    for case in old.cases {
+        if judge_find(new.index, case.name) is .None {
+            failures.not_judged.push(judge_test_failure(case.name, "it did not run with the new compiler"))
+        }
+    }
+    Comparison { command: "test", method: .SingleTests, failures }
+}
+
+/// Whether the program started and ended by itself. 126 and 127 mean it couldn't start.
+priv fn judge_finished(ran: Ran) -> bool {
+    match ran.outcome {
+        .Exited(code) => code != 126 && code != 127,
+        _ => false,
+    }
+}
+
+priv fn judge_verdict(command: str, ran: Ran) -> JudgeVerdict {
+    if command == "test" && has_no_tests(ran) {
+        return .Good
+    }
+    if !judge_finished(ran) {
+        return .Unknown
+    }
+    if ran.outcome == .Exited(0) {
+        .Good
+    } else {
+        .Bad
+    }
+}
+
+/// Why a run whose verdict is unknown says nothing.
+priv fn judge_why(outcome: Outcome) -> str {
+    match outcome {
+        .Exited(code) => "it could not run: exit code $code",
+        .Signalled(number) => "it was stopped by signal $number",
+        .TimedOut => "it timed out",
+        .CouldNotRun(why) => "it could not run: $why",
+    }
+}
+
+priv fn judge_output(command: str, ran: Ran) -> str {
+    if command == "test" {
+        return readable_test_output(ran)
+    }
+    let errors = std.text.from_utf8_lossy(ran.stderr)
+    if errors.trim() != "" {
+        errors
+    } else {
+        std.text.from_utf8_lossy(ran.stdout)
+    }
+}
+
+priv fn judge_failure(command: str, test_name: Option<str>, detail: str) -> Failure {
+    Failure { command: command.clone(), test_name: test_name.clone(), detail: judge_cut(detail) }
+}
+
+priv fn judge_test_failure(name: str, detail: str) -> Failure {
+    judge_failure("test", .Some(name.clone()), detail)
+}
+
+/// Trimmed, and at most `JUDGE_DETAIL_BYTES` long with the `…` that marks a cut.
+priv fn judge_cut(detail: str) -> str {
+    let text = detail.trim()
+    if text.len() <= JUDGE_DETAIL_BYTES {
+        return text.clone()
+    }
+    let end = std.text.floor_char_boundary(text, JUDGE_DETAIL_BYTES - "…".len())
+    let cut: str = text[0..end].clone()
+    cut.push("…")
+    cut
 }
