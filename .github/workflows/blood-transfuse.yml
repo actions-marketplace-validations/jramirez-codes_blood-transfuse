@@ -1,0 +1,55 @@
+# Upgrades this repository with the code in it. This is until the first release exists, after which the copy
+# in examples/ will do. The bot can't raise the Blood version in dev/Dockerfile
+name: Blood upgrade
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: blood-transfuse
+  cancel-in-progress: false
+# Two jobs, so that the one that runs project code never holds a token that can write
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: dev/blood build --release -o blood-transfuse
+      - uses: ./
+        id: engine
+        with:
+          binary: ./blood-transfuse
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blood-transfuse
+          path: ${{ steps.engine.outputs.results }}
+          if-no-files-found: error
+          retention-days: 7
+  # Never run project code in this job: it can write to the repository
+  publish:
+    needs: upgrade
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Built again here: a binary from the first job could have been changed by the code that ran there
+      - run: dev/blood build --release -o blood-transfuse
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blood-transfuse
+          path: ${{ runner.temp }}/results
+      - uses: ./publish
+        with:
+          results: ${{ runner.temp }}/results
+          binary: ./blood-transfuse
