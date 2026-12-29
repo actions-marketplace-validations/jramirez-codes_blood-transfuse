@@ -204,7 +204,7 @@ pub fn upgrade_title(upgrade: Upgrade) -> str {
 pub struct Marker {
     pub from: str
     pub to: str
-    /// `clean` or `needs_work`.
+    /// `clean`, `clean_with_advice` or `needs_work`.
     pub status: str
     pub commit: str
 }

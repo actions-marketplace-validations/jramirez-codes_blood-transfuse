@@ -191,7 +191,7 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
     }
     let upgrade = Upgrade { from: report.from.clone(), to: report.to.clone() }
     let title = upgrade_title(upgrade)
-    let needs_work = report.status != .Clean
+    let needs_work = report.status != .Clean && report.status != .CleanWithAdvice
     let pulls = read_pulls(github, BOT_BRANCH, base)?
     let branch = read_bot_branch(github, BOT_BRANCH, head)?
     // Else a merged upgrade would be opened again, and an old run could undo a newer one. This comes
@@ -229,7 +229,7 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
     } else {
         git_word(root, own, ["commit-tree", "--no-gpg-sign", "-p", head.clone(), "-m", title.clone(), tree.clone()])?
     }
-    let status = if needs_work { "needs_work" } else { "clean" }
+    let status = if needs_work { "needs_work" } else if report.status == .Clean { "clean" } else { "clean_with_advice" }
     let body = pr_body(report)
     let done = marked(body, upgrade, status, new)
     // As long as this names no commit, the next run finishes what fails here.
@@ -257,11 +257,11 @@ priv fn publish_results(options: PublishOptions) -> str needs { Runner, std.sys.
             return "$did It needs work, but it is not a draft, and the next run tries that again: $why"
         }
         write_pull(github, pull.number, title, done)?
-        return "Updated pull request #${pull.number}. ${state_line(needs_work, drafted == .Done)}"
+        return "Updated pull request #${pull.number}. ${state_line(report.status, drafted == .Done)}"
     }
     if !same { push_bot_branch(checkout, env, job, new, old)? }
     let made = create_pull(github, BOT_BRANCH, base, PullText { title, body: done, draft: needs_work })?
-    "Opened pull request #${made.number}. ${state_line(needs_work, made.draft)}"
+    "Opened pull request #${made.number}. ${state_line(report.status, made.draft)}"
 }
 
 priv fn marked(body: str, upgrade: Upgrade, status: str, commit: str) -> str {
@@ -269,7 +269,8 @@ priv fn marked(body: str, upgrade: Upgrade, status: str, commit: str) -> str {
     "$body\n\n${marker_line(marker)}"
 }
 
-priv fn state_line(needs_work: bool, draft: bool) -> str {
-    if !needs_work { return "It is ready for review." }
+priv fn state_line(status: Status, draft: bool) -> str {
+    if status == .Clean { return "It is ready for review." }
+    if status == .CleanWithAdvice { return "It is ready for review, with advice to read." }
     if draft { "It needs work, so it is a draft." } else { "It needs work. This repository has no drafts, so only its text says so." }
 }

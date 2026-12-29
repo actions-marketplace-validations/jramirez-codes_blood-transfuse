@@ -8,6 +8,7 @@ priv fn status_line(status: Status, out: str) -> str {
     let what = match status {
         .UpToDate => "up to date, nothing to do",
         .Clean => "clean: no problems with the new compiler",
+        .CleanWithAdvice => "clean, with advice to read: no problems with the new compiler, but see the report",
         .NeedsWork => "needs work: see the report",
     }
     "$what. Results are in $out\n"

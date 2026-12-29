@@ -34,6 +34,8 @@ pub struct Ran {
 pub enum Status {
     UpToDate
     Clean
+    /// As `Clean`, but the compiler gave advice that a person should read.
+    CleanWithAdvice
     NeedsWork
 }
 
@@ -69,7 +71,7 @@ pub struct Comparison {
     pub failures: Failures
 }
 
-/// Work `blood rewrite` left to a person. `line` and `column` are 0 when unknown.
+/// Work that is left to a person. `line` and `column` are 0 when unknown.
 @derive(Eq, Show, std.Json)
 pub struct ManualWork {
     pub path: str = ""
@@ -77,6 +79,25 @@ pub struct ManualWork {
     pub column: u64 = 0
     pub symbol: str = ""
     pub message: str
+}
+
+/// `line` and `column` are 0 when unknown.
+@derive(Eq, Show, std.Json)
+pub struct AdvicePlace {
+    pub path: str
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+/// What `blood rewrite` notes about the new version, which is not unfinished work. Untrusted text.
+@derive(Eq, Show, std.Json)
+pub struct Advice {
+    pub symbol: str = ""
+    pub message: str
+    /// How many notes said this.
+    pub count: u64
+    /// The first few of them that name a file.
+    pub places: Vec<AdvicePlace> = []
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -149,6 +170,10 @@ pub struct Report {
     /// Dependency entries the new compiler asked for. The runs that found them are not in `commands`.
     pub added_deps: Vec<AddedDep> = []
     pub manual_work: Vec<ManualWork> = []
+    /// From the `notes` of `blood rewrite`, one item for each symbol and message.
+    pub advice: Vec<Advice> = []
+    /// How many more items of advice there were than fit in `advice`.
+    pub advice_left_out: u64 = 0
     /// Automatic fixes that `blood lint --fix` knows about but did not apply. Not a failure.
     pub lint_unapplied: u64 = 0
 }

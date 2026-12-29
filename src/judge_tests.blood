@@ -359,12 +359,22 @@ test "judge: long details are cut on a character boundary" {
     assert tests.failures.new[0].detail == detail
 }
 
-test "judge: manual work from notes" {
+test "judge: notes are advice, and unclear ones are manual work" {
     let ran = judge_exit(0, "{\"ok\":true,\"applied\":true,\"files\":[],\"notes\":[{\"path\":\"app.blood\",\"line\":3,\"col\":30,\"symbol\":\"std.log.parse_traceparent\",\"message\":\"now takes more\"},{}]}", "")
+    let notes = rewrite_notes(ran)
+    assert notes.len() == 1
+    assert notes[0] == ManualWork { path: "app.blood", line: 3, column: 30, symbol: "std.log.parse_traceparent", message: "now takes more" }
     let work = manual_work(ran, "0.0.10")
-    assert work.len() == 2
-    assert work[0] == ManualWork { path: "app.blood", line: 3, column: 30, symbol: "std.log.parse_traceparent", message: "now takes more" }
-    assert work[1] == ManualWork { message: "" }
+    assert work.len() == 1 && work[0] == ManualWork { message: "a note of blood rewrite has no message: {}" }
+    for (fields, left) in [
+        ("\"notes\":[\"n\"]", ""), ("\"notes\":[]", ""),
+        ("\"notes\":{\"a\":1}", "the notes of blood rewrite could not be read: {\"a\":1}"),
+        ("\"notes\":\"n\"", "the notes of blood rewrite could not be read: \"n\""),
+        ("\"notes\":[\"n\",7]", "a note of blood rewrite has no message: 7"),
+    ] {
+        assert judge_rewrite(0, "\"ok\":true,$fields") == left
+    }
+    assert rewrite_notes(judge_ran(.TimedOut, "{\"notes\":[\"n\"]}", "")).is_empty()
     assert manual_work(judge_exit(0, "{\"ok\":true}", ""), "0.0.10").is_empty()
 }
 
@@ -411,13 +421,14 @@ test "judge: manual work stops at 500 items" {
     let work = manual_work(judge_exit(1, "{\"ok\":false,\"message\":\"m\",\"notes\":[$many],\"skipped\":[$many]}", ""), "0.0.10")
     assert work.len() == 500
     assert work[0].message == "blood rewrite failed: m"
-    // 1 failure, 600 notes and 600 skipped, of which 499 are kept.
-    assert work[499].message == "702 more items were left out of this report"
+    // 1 failure and 600 skipped, of which 499 are kept. Notes don't count.
+    assert work[499].message == "102 more items were left out of this report"
+    assert rewrite_notes(judge_exit(1, "{\"notes\":[$many]}", "")).len() == 600
 
     let exact = std.text.join(["\"x\"" for _ in 0..500], ",")
-    let all = manual_work(judge_exit(0, "{\"ok\":true,\"notes\":[$exact]}", ""), "0.0.10")
+    let all = manual_work(judge_exit(0, "{\"ok\":true,\"skipped\":[$exact]}", ""), "0.0.10")
     assert all.len() == 500
-    assert all[499].message == "x"
+    assert all[499].message == "skipped: x"
 }
 
 test "judge: no tests after the upgrade, but not before" {
@@ -557,7 +568,7 @@ priv fn judge_rewrite(code: u64, fields: str) -> str {
 
 test "judge: a rewrite that stopped early" {
     let stopped = "blood rewrite stopped at Blood 0.0.24 instead of 0.0.26"
-    assert judge_rewrite(0, "\"ok\":true,\"to\":\"0.0.24\",\"notes\":[\"n\"]") == "$stopped|n"
+    assert judge_rewrite(0, "\"ok\":true,\"to\":\"0.0.24\",\"skipped\":[\"n\"]") == "$stopped|skipped: n"
     assert judge_rewrite(0, "\"ok\":true,\"to\":\"0.0.24\",\"requested_to\":\"0.0.26\"") == stopped
     assert judge_rewrite(1, "\"ok\":false,\"message\":\"m\",\"to\":\"0.0.24\"") == "blood rewrite failed: m|$stopped"
     assert judge_rewrite(0, "\"ok\":true,\"to\":\"0.0.26\",\"requested_to\":\"0.0.27\"") == "blood rewrite stopped at Blood 0.0.26 instead of 0.0.27"

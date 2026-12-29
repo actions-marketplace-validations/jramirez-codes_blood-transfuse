@@ -6,9 +6,12 @@ pub fn pr_body(report: Report) -> str {
     if report.status == .UpToDate {
         return report_up_to_date(report)
     }
-    let body = report_body(report, true)
-    // Built again rather than cut: a cut could remove a closing fence.
-    if body.len() > 60000 { report_body(report, false) } else { body }
+    // Built again rather than cut: a cut could remove a closing fence. The list of advice goes first.
+    for advice in [true, false] {
+        let body = report_body(report, true, advice)
+        if body.len() <= 60000 { return body }
+    }
+    report_body(report, false, false)
 }
 
 priv fn report_up_to_date(report: Report) -> str {
@@ -19,16 +22,21 @@ priv fn report_up_to_date(report: Report) -> str {
     "This project already uses Blood ${report.from}. Nothing to do."
 }
 
-/// Without `blocks`, only headings and counts stand for the lists, so the body stays small.
-priv fn report_body(report: Report, blocks: bool) -> str {
+/// Without `blocks`, only headings and counts stand for the lists, so the body stays small. `advice` is the
+/// same for the list of advice.
+priv fn report_body(report: Report, blocks: bool, advice: bool) -> str {
     let parts: Vec<str> = []
     parts.push("Upgrades Blood from ${report.from} to ${report.to}.")
-    if report.status == .Clean {
-        parts.push(if report_cell(report, .After, "test") == "no tests" {
+    if report.status == .Clean || report.status == .CleanWithAdvice {
+        let text = if report_cell(report, .After, "test") == "no tests" {
             "The project checks with the new compiler. It has no tests."
         } else {
             "The project checks and its tests pass with the new compiler."
-        })
+        }
+        if report.status == .CleanWithAdvice {
+            text.push(" **There is advice to read before merging**, because behaviour can change without a failing test.")
+        }
+        parts.push(move text)
     } else {
         parts.push("**This needs work before merging.**")
     }
@@ -114,6 +122,17 @@ priv fn report_body(report: Report, blocks: bool) -> str {
         manual.push(report_manual_line(work))
     }
     report_section(mut parts, "Left to do by hand", "", manual, report.manual_work.len(), blocks)
+
+    let advised: Vec<str> = []
+    for item in report.advice {
+        if advised.len() == 20 { break }
+        advised.push(report_advice(item))
+    }
+    let intro = "What blood rewrite notes about the new version. It is not counted as unfinished work, but some of it may need a change."
+    if report.advice_left_out > 0 {
+        intro.push(" ${report.advice_left_out} more did not fit in report.json.")
+    }
+    report_section(mut parts, "Advice to read", intro, advised, report.advice.len(), advice)
 
     let steps: Vec<str> = []
     let failed_steps: u64 = 0
@@ -249,13 +268,36 @@ priv fn report_indent(text: str) -> str {
     out
 }
 
+priv fn report_place(path: str, line: u64, column: u64) -> str {
+    let place: Vec<str> = []
+    if !path.is_empty() { place.push(report_line(path)) }
+    if line > 0 { place.push("$line") }
+    if column > 0 { place.push("$column") }
+    std.text.join(place, ":")
+}
+
+/// An item of advice, and under it how often it was given and the first places.
+priv fn report_advice(item: Advice) -> str {
+    let out = if item.symbol.is_empty() { "" } else { "${report_line(item.symbol)}: " }
+    out.push(report_line(item.message))
+    let places: Vec<str> = []
+    for place in item.places {
+        if places.len() == 3 { break }
+        places.push(report_place(place.path, place.line, place.column))
+    }
+    let under: Vec<str> = []
+    if item.count > 1 { under.push("${item.count} times") }
+    if !places.is_empty() {
+        let such = if item.count > places.len() { "such as " } else { "" }
+        under.push("$such${std.text.join(places, ", ")}")
+    }
+    if !under.is_empty() { out.push("\n  ${std.text.join(under, ", ")}") }
+    out
+}
+
 /// `PATH:LINE:COLUMN SYMBOL: MESSAGE`, without the parts that are unknown.
 priv fn report_manual_line(work: ManualWork) -> str {
-    let place: Vec<str> = []
-    if !work.path.is_empty() { place.push(report_line(work.path)) }
-    if work.line > 0 { place.push("${work.line}") }
-    if work.column > 0 { place.push("${work.column}") }
-    let out = std.text.join(place, ":")
+    let out = report_place(work.path, work.line, work.column)
     if !work.symbol.is_empty() {
         if !out.is_empty() { out.push(" ") }
         out.push(report_line(work.symbol))

@@ -405,6 +405,23 @@ priv fn judge_skipped(ran: Ran) -> Vec<str> fails { JudgeUnreadable } {
     names
 }
 
+/// The notes of a run of `blood --json rewrite`: what it advises, not what it left undone. What is unclear
+/// about them is in `manual_work`.
+pub fn rewrite_notes(ran: Ran) -> Vec<ManualWork> {
+    let notes: Vec<ManualWork> = []
+    if !(ran.outcome is .Exited(_)) { return notes }
+    let .Some(result) = judge_json(ran.stdout) else { return notes }
+    let .Some(elements) = result.get_view("notes") else { return notes }
+    if !elements.is_array() { return notes }
+    for i in 0..elements.len() {
+        if elements.at_view(i) is .Some(element) {
+            let note = judge_item(element, "")
+            if !note.message.is_empty() { notes.push(move note) }
+        }
+    }
+    notes
+}
+
 /// What a run of `blood --json rewrite` to version `to` left to do by hand.
 pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
     if !(ran.outcome is .Exited(_)) {
@@ -439,11 +456,18 @@ pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
             work.push(judge_note("blood rewrite stopped at Blood $reached instead of $wanted"))
         }
     }
+    // Notes are advice, but only when they can be read.
     if result.get_view("notes") is .Some(notes) {
-        for i in 0..notes.len() {
-            if notes.at_view(i) is .Some(element) {
-                work.push(judge_item(element, ""))
+        if notes.is_array() {
+            for i in 0..notes.len() {
+                if notes.at_view(i) is .Some(element) {
+                    if judge_item(element, "").message.is_empty() {
+                        work.push(judge_note("a note of blood rewrite has no message: ${element.encode()}"))
+                    }
+                }
             }
+        } else {
+            work.push(judge_note("the notes of blood rewrite could not be read: ${notes.encode()}"))
         }
     }
     for list in ["blocked", "blocked_callers", "skipped", "skipped_busy", "skipped_fns", "deferred"] {
@@ -452,7 +476,6 @@ pub fn manual_work(ran: Ran, to: str) -> Vec<ManualWork> {
             for i in 0..elements.len() {
                 if elements.at_view(i) is .Some(element) {
                     let item = judge_item(element, prefix)
-                    // Only an element of `notes` may be left without a message.
                     if item.message == prefix {
                         item.message.push(element.encode())
                     }
