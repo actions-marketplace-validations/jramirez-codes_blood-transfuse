@@ -1,5 +1,3 @@
-[![BloodPkg](https://bloodpkg.org/badge/jramirez-codes/blood-transfuse.svg)](https://bloodpkg.org/pkg/jramirez-codes/blood-transfuse/)
-
 <p align="center">
   <img src="docs/assets/hero.svg" width="100%" alt="blood-transfuse. A new Blood version ships, your project gets a tested upgrade PR, you review it and you merge it.">
 </p>
@@ -7,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/jramirez-codes/blood-transfuse/actions/workflows/ci.yml"><img src="https://github.com/jramirez-codes/blood-transfuse/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/written_in-Blood_0.0.28-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Written in Blood 0.0.28"></a>
-  <img src="https://img.shields.io/badge/status-early_development-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Status: early development">
+  <a href="https://bloodpkg.org/pkg/jramirez-codes/blood-transfuse/"><img src="https://bloodpkg.org/badge/jramirez-codes/blood-transfuse.svg" alt="BloodPkg"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="MIT license"></a>
 </p>
 
