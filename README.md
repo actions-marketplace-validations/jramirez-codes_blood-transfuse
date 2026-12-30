@@ -101,7 +101,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 `BLOOD_TRANSFUSE_TOKEN`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.3.1
         with:
           results: ${{ runner.temp }}/results
           token: ${{ secrets.BLOOD_TRANSFUSE_TOKEN }}
@@ -110,12 +110,12 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 **If the project is in a subfolder**, give both actions the same `project`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.3.0
+      - uses: jramirez-codes/blood-transfuse@v0.3.1
         id: engine
         with:
           project: my/project
       # and in the publish job
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.3.1
         with:
           project: my/project
           results: ${{ runner.temp }}/results
@@ -127,7 +127,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 Give the first action your own commands with `verify`, one per line:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.3.0
+      - uses: jramirez-codes/blood-transfuse@v0.3.1
         id: engine
         with:
           verify: |
