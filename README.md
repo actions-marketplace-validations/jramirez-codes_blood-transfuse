@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/jramirez-codes/blood-transfuse.svg)](https://bloodpkg.org/pkg/jramirez-codes/blood-transfuse/)
+
 <p align="center">
   <img src="docs/assets/hero.svg" width="100%" alt="blood-transfuse. A new Blood version ships, your project gets a tested upgrade PR, you review it and you merge it.">
 </p>
