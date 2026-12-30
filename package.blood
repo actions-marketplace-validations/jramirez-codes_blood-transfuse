@@ -2,6 +2,6 @@ Package {
     name: "transfuse"
     version: "0.3.0"
     entry: "transfuse.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     deps: [Dep { name: "tar", source: .Blood }, Dep { name: "semver", source: .Blood }]
 }
