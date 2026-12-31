@@ -30,11 +30,20 @@ Action only downloads its prebuilt binary and runs it.
 - Don't open issues, PRs or comments on any repository but this one. Keep it private.
 
 ## What a run does
+0. The action first runs `blood-transfuse preflight`, in a step of its own before any project code. Only for
+   `GITHUB_EVENT_NAME=schedule`, it finds both versions as step 1 does and looks up the bot's branch and pull requests. When the
+   pull request for this upgrade was closed unmerged (`Declined` in `plan_pull`), or the open one has the key of this run, it writes
+   results with the status `unchanged`, and the upgrade is skipped. The key (`run_key`) is a SHA-256 of the commit, both versions, this
+   program's version, the project folder and the `verify` commands. The report has one only when everything was judged (`all_judged`,
+   `DepsStep.judged`), and `publish` puts it in a hidden comment before the marker. A missing or different key alone is no reason
+   for `publish` to write. When anything fails, the full run goes ahead. Else a last line `to: X.Y.Z` hands the version on to the upgrade.
 1. Read the `toolchain: "X.Y.Z"` pin from `workspace.blood` or `package.blood`. With no pin,
    the caller must pass `--from`. Find the latest stable release of `anomalyco/blood`. Stop
    successfully, changing nothing, if the project is already on it.
 2. Download both compilers (`blood-X.Y.Z-linux-x86_64.tar.gz` or `-linux-arm64`) and check them
    against the release's `SHA256SUMS.txt`. Refuse on a mismatch. Refuse unsafe archive members.
+   Only the `curl` calls overlap (`Runner.run_all`). When one fails, nothing is installed. Checks, unpacking and installing
+   go one compiler after the other. Commands that run project code never overlap: they use `Runner.run`.
 3. Baseline with the old compiler: `blood pkg fetch`, `blood check`, `blood test`. If the fetch failed
    or a command stopped at loading packages, there is no baseline: later failures are "not judged".
    If the fetch only failed on the ref pins in package.lock, the old compiler's `blood pkg update` and a second fetch
@@ -57,6 +66,13 @@ Action only downloads its prebuilt binary and runs it.
    `needs_work`. The `notes` of `blood rewrite` are advice: grouped by symbol and message, and never a reason for
    `needs_work`. `blocked*`, `skipped*`, `deferred`, a held pin, files left out of the patch, refused dependency
    entries and anything unclear are manual work, and mean `needs_work`. With advice it is never plain `clean`.
+   The PR body shows how long commands took, from `duration_ms`, and links the release notes, built only from parsed versions.
+   Times differ in every run, so a changed time alone is never news: `publish` decides by the commit and the marker, not the text.
+7. The program's last line on stdout is `status: ` and the status. `action.yml` passes on only the words that it lists, as its
+   output `status`, and appends `pr_body.md` to the run's page. The workflows skip `publish` for `up_to_date` and `unchanged`;
+   without a status it runs. A new status goes in `Status`, `status_word`, `status_text`, `status_of`, `pr_body`, `parse_report` and
+   `read_results` (they refuse a report whose status doesn't fit its contents), `publish_results`, `state_line`, `HELP`, `action.yml`
+   (the list and the description of the output), the README, and, when there is nothing to publish, the `if` of both workflows.
 
 ## Facts about Blood (0.0.26)
 - Set `BLOOD_TOOLCHAIN=local` and `BLOOD_TOOLCHAIN_AUTO=0`, so the compiler that was started is
@@ -81,8 +97,10 @@ Action only downloads its prebuilt binary and runs it.
 - A project's code and tests are untrusted. Every `blood` command gets a minimal environment
   with no tokens and a separate HOME.
 - The engine never adds `caps`, `allow_ffi`, `allow_callbacks`, `ffi` or a `Grant` to a project.
-- The job that runs project code has a read-only token. A separate job, which never runs
-  project code, receives only the patch and report and opens the PR.
+- The job that runs project code has a read-only token. In `action.yml` only the preflight step gets it, before
+  any project code runs. The workflow's checkout step uses it too, and must keep `persist-credentials: false`.
+  A separate job, which never runs project code, receives only the patch and report
+  and opens the PR.
 - Treat the patch, the report and compiler output as untrusted in the publishing job: refuse
   paths outside the project, under `.git` or `.github`, and symlinks. Text put in a PR body
   must not break out of its code block or mention people.

@@ -1,5 +1,5 @@
 # Copy to .github/workflows/blood-transfuse.yml
-# To pin a release, replace @v0.3.0 in both places with its commit SHA
+# To pin a release, replace @v0.4.0 in both places with its commit SHA
 name: Blood upgrade
 on:
   schedule:
@@ -19,11 +19,15 @@ jobs:
     timeout-minutes: 160
     permissions:
       contents: read
+      # For private repositories: to skip a scheduled run that would only repeat what the pull request has
+      pull-requests: read
+    outputs:
+      status: ${{ steps.engine.outputs.status }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jramirez-codes/blood-transfuse@v0.3.0
+      - uses: jramirez-codes/blood-transfuse@v0.4.0
         id: engine
         # Your own commands, run after blood check and blood test, before and after the upgrade. No shell runs them.
         # They only run in this job, which can't write to the repository
@@ -40,6 +44,8 @@ jobs:
   # Never run project code in this job: it can write to the repository
   publish:
     needs: upgrade
+    # Nothing to publish. Without a status it runs, and checks the results itself
+    if: needs.upgrade.outputs.status != 'up_to_date' && needs.upgrade.outputs.status != 'unchanged'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -53,6 +59,6 @@ jobs:
         with:
           name: blood-transfuse
           path: ${{ runner.temp }}/results
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.4.0
         with:
           results: ${{ runner.temp }}/results

@@ -12,6 +12,8 @@ pub struct DepsStep {
     /// The root of the workspace in the copy, "" when nothing was missing or it is unknown.
     pub root: str = ""
     pub manual_work: Vec<ManualWork> = []
+    /// Every run finished in time and gave an answer.
+    pub judged: bool = true
 }
 
 /// A package.blood in the copy.
@@ -42,6 +44,8 @@ priv struct DepsState {
     manual_work: Vec<ManualWork> = []
     /// Blood's own packages, once they were needed.
     catalog: Option<Vec<str>> = .None
+    /// A run did not finish, gave no answer or failed in a way that may not happen the next time.
+    unanswered: bool = false
 }
 
 /// The new compiler and where it runs.
@@ -72,8 +76,15 @@ priv fn deps_check(tool: DepsTool) -> Ran needs { Runner, std.sys.Clock, std.sys
     deps_blood(tool, "check (missing dependency entries)", ["--json", "check", "--all-errors"])
 }
 
+/// Runs a `blood pkg` command that only looks something up.
+priv fn deps_ask(tool: DepsTool, mut state: DepsState, name: str, words: Vec<str>) -> Ran needs { Runner, std.sys.Clock, std.sys.Stdio } {
+    let ran = deps_blood(tool, name, words)
+    if missing_success(ran).is_none() { state.unanswered = true }
+    ran
+}
+
 /// The root of the workspace that the compiler uses for the project, `.None` when that is unclear.
-priv fn deps_root(tool: DepsTool) -> Option<str> needs { Runner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
+priv fn deps_root(tool: DepsTool, mut state: DepsState) -> Option<str> needs { Runner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
     let project = tool.lab.project.clone()
     if entry_kind(std.path.join(project, "workspace.blood"))? == .Some(.File) { return .Some(project) }
     let text = try {
@@ -85,7 +96,7 @@ priv fn deps_root(tool: DepsTool) -> Option<str> needs { Runner, std.sys.Fs, std
     let .Some(name) = manifest_name(text) else { return .None }
     if !is_package_name(name) { return .None }
     // The compiler names the project's own folder from the root, so the rest of its path is the root.
-    let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", name.clone()])
+    let info = deps_ask(tool, mut state, "pkg info", ["--json", "pkg", "info", name.clone()])
     let .Member(folder) = package_home(info, name) else { return .None }
     if folder == "." { return .Some(project) }
     let end = "/$folder"
@@ -129,7 +140,7 @@ priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 ne
     for i in 0..state.manifests.len() {
         if state.manifests[i].user == user { return i }
     }
-    let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", user.clone()])
+    let info = deps_ask(tool, mut state, "pkg info", ["--json", "pkg", "info", user.clone()])
     let .Member(folder) = package_home(info, user) else {
         fail ManifestUnclear { reason: "Blood does not say where in this project that package is" }
     }
@@ -153,13 +164,14 @@ priv fn deps_manifest(tool: DepsTool, mut state: DepsState, user: str) -> u64 ne
 
 /// Whether `package` is one of Blood's own, or else a member of this workspace.
 priv fn deps_is_official(tool: DepsTool, mut state: DepsState, package: str) -> bool needs { Runner, std.sys.Clock, std.sys.Stdio } fails { ManifestUnclear } {
-    let info = deps_blood(tool, "pkg info", ["--json", "pkg", "info", package.clone()])
+    let info = deps_ask(tool, mut state, "pkg info", ["--json", "pkg", "info", package.clone()])
     match package_home(info, package) {
         .Member(_) => return false,
         .Other => {},
         .Official => {
             if state.catalog.is_none() {
-                state.catalog = .Some(official_packages(deps_blood(tool, "pkg search", ["--json", "pkg", "search"])))
+                let search = deps_ask(tool, mut state, "pkg search", ["--json", "pkg", "search"])
+                state.catalog = .Some(official_packages(search))
             }
             let known = if state.catalog is .Some(names) { names.contains(package) } else { false }
             if known { return true }
@@ -320,6 +332,7 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
             if !late && refused.is_none() {
                 state.added = move entries
                 if missing_unknown(check) is .Some(why) {
+                    state.unanswered = true
                     state.manual_work.push(ManualWork {
                         message: "after dependency entries were added, it is unknown whether more are missing: $why",
                     })
@@ -345,10 +358,12 @@ priv fn deps_apply(tool: DepsTool, mut state: DepsState, move wanted: Vec<DepsEn
             waiting.push(batch.slice(0, half))
             continue
         }
+        if update.outcome != .Exited(0) && !wants_powers(update) { state.unanswered = true }
         for entry in batch {
             deps_give_up(mut state, deps_missing_of(state, entry), state.manifests[entry.at].shown.clone(), why)
         }
         if late || !finished {
+            state.unanswered = true
             for rest in waiting {
                 for entry in rest {
                     deps_give_up(mut state, deps_missing_of(state, entry), state.manifests[entry.at].shown.clone(), why)
@@ -374,10 +389,14 @@ priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs
     if missing_unknown(first) is .Some(why) {
         return DepsStep {
             manual_work: [ManualWork { message: "it is unknown whether dependency entries are missing, so none were added: $why" }],
+            judged: false,
         }
     }
     let missing = missing_deps(first)
-    if !missing.deps.is_empty() { state.root = deps_root(tool)? }
+    if !missing.deps.is_empty() {
+        let root = deps_root(tool, mut state)?
+        state.root = move root
+    }
     for _ in 0..DEPS_ROUNDS {
         let wanted = deps_plan(tool, mut state, missing.deps)?
         if wanted.is_empty() { break }
@@ -400,7 +419,11 @@ priv fn add_missing_deps(lab: Lab, program: str, version: str) -> DepsStep needs
             message: shorten("an error about a missing dependency entry could not be read: ${missing.unread[i]}", MAX_OUTPUT),
         })
     }
-    let step = DepsStep { root: state.root ?? "", manual_work: state.manual_work.clone() }
+    let step = DepsStep {
+        root: state.root ?? "",
+        manual_work: state.manual_work.clone(),
+        judged: !state.unanswered && deps_time_left(tool) > 0,
+    }
     for entry in state.added {
         step.added.push(AddedDep {
             file: state.manifests[entry.at].shown.clone(),

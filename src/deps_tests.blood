@@ -514,3 +514,88 @@ test "deps: advice of the rewrite to add an entry that was added is dropped, all
         assert all.advice.len() == 5 && all.advice[0].message == toml && all.advice[0].count == 7
     }
 }
+
+/// The step alone, on a copy of the bench's project.
+priv fn deps_step(b: Bench) -> DepsStep needs { Runner, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
+    let checkout = find_checkout(b.options.project)?
+    let base = take_base(checkout, std.path.join(b.dir, "step-base"), git_env())?
+    let lab = new_lab(base, std.path.join(b.dir, "step"), checkout.prefix, 900)?
+    add_missing_deps(lab, "${b.dir}/toolchains/0.0.10/blood", "0.0.10")?
+}
+
+test "deps: a step that added or refused an entry is judged" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let added = deps_step(deps_bench("${t.path()}/added", "", "a a exec deps\n")?)?
+        assert added.added.len() == 1 && added.judged
+        let refused = deps_step(deps_bench("${t.path()}/refused", "", "a a bls deps\n")?)?
+        assert refused.added.is_empty() && !refused.manual_work.is_empty() && refused.judged
+    }
+}
+
+test "deps: a check without a readable answer is not judged" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_bench(t.path(), "", "")?
+        on(b, "0.0.10", "check", "echo nonsense; exit 1")?
+        let step = deps_step(b)?
+        assert step.added.is_empty() && !step.judged
+    }
+}
+
+test "deps: a step with a run that could work the next time is not judged" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // What the compiler is asked, and how it fails then.
+        let cases: Vec<(str, str)> = [
+            ("--json pkg update", r#"echo '{"ok":false,"error":"could not reach github.com"}'; exit 1"#),
+            ("--json pkg update", "exit 1"),
+            ("--json pkg info a", "exit 1"),
+            ("--json pkg info toml", r#"echo '{"ok":false,"error":"could not reach github.com"}'; exit 1"#),
+            ("--json pkg info toml", r"kill -9 $$"),
+            ("--json pkg info toml", "echo nonsense; exit 0"),
+            ("--json pkg search", "exit 1"),
+        ]
+        for i in 0..cases.len() {
+            match cases[i] {
+                (asked, answer) => {
+                    let b = deps_bench("${t.path()}/$i", "", "a a toml deps\n")?
+                    on(b, "0.0.10", "pkg", "if [ \"$$*\" = \"$asked\" ]; then $answer; fi\n$DEPS_PKG")?
+                    let step = deps_step(b)?
+                    assert step.added.is_empty() && step.manual_work.len() == 1 && !step.judged
+                }
+            }
+        }
+        // Only the first question, which is where the workspace of a member starts.
+        let b = deps_member_bench("${t.path()}/root", "a a toml deps\n")?
+        on(b, "0.0.10", "pkg", "if [ ! -f \"$$here/asked\" ]; then : > \"$$here/asked\"; exit 1; fi\n$DEPS_PKG")?
+        let step = deps_step(b)?
+        assert step.added.is_empty() && !step.judged
+    }
+}
+
+test "deps: a cycle that the new entry would make is judged" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_bench(t.path(), "", "a a toml deps\n")?
+        on(b, "0.0.10", "cycle", "a toml\n")?
+        let step = deps_step(b)?
+        assert step.added.is_empty() && step.manual_work[0].message.contains("dependency cycle") && step.judged
+    }
+}
+
+test "deps: a step whose time ran out is not judged" {
+    provide { EngineTest } {
+        let t = std.r#test.TempDir.with_prefix("deps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = deps_bench(t.path(), "", "a a exec deps\na a toml deps\n")?
+        provide { std.sys.Clock.Test, std.sys.Stdio.Null, Runner.Slow(600, 400) } {
+            let step = deps_step(b)?
+            assert step.added.is_empty() && !step.judged
+        }
+    }
+}

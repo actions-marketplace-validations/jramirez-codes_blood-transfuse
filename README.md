@@ -4,8 +4,8 @@
 
 <p align="center">
   <a href="https://github.com/jramirez-codes/blood-transfuse/actions/workflows/ci.yml"><img src="https://github.com/jramirez-codes/blood-transfuse/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
-  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/written_in-Blood_0.0.26-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Written in Blood 0.0.26"></a>
-  <img src="https://img.shields.io/badge/status-early_development-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Status: early development">
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/written_in-Blood_0.0.28-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Written in Blood 0.0.28"></a>
+  <a href="https://bloodpkg.org/pkg/jramirez-codes/blood-transfuse/"><img src="https://bloodpkg.org/badge/jramirez-codes/blood-transfuse.svg" alt="BloodPkg"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="MIT license"></a>
 </p>
 
@@ -50,8 +50,8 @@ We tried it on eight public projects, going from Blood 0.0.21–0.0.25 to 0.0.26
   two still failed, in part because some packages need powers, which the bot never grants.
 
 So the first pull request will probably be a draft. It shows the checks and tests before and after, the new failures and
-what is left to do by hand. Read all of its changes before you merge, also when everything passes: it knows only what the
-compiler and your tests say.
+what is left to do by hand, and links the release notes and Blood's upgrade guide. Read all of its changes before you merge,
+also when everything passes: it knows only what the compiler and your tests say.
 
 **Advice is not unfinished work.** `blood rewrite` also notes what changed in the new version where your project may use it.
 Most of these notes need no change, so they don't make the pull request a draft. When check and tests pass and there is
@@ -77,8 +77,19 @@ Your project needs a `toolchain:` pin in `package.blood` or `workspace.blood`, s
 4. Start it once by hand under **Actions → Blood upgrade → Run workflow**, or wait for the daily run.
 
 When there is a newer Blood version, it pushes the branch `blood-transfuse/upgrade` and opens one pull request, or updates
-the open one. The pull request is a draft while something needs work. The full results are in the run's artifacts. As long as
-neither the upgrade, its result nor your default branch changes, it leaves the pull request as you left it.
+the open one. The pull request is a draft while something needs work. The run's page shows the text of the pull request, also when
+there is nothing to publish, and the full results are in its artifacts. As long as
+neither the upgrade, its result nor your default branch changes, it leaves the pull request as you left it. The times in it are
+then those of the run that wrote it.
+
+**A daily run that would only repeat itself is skipped**: it downloads no compilers and runs none of your code. That is so after
+you closed the pull request to refuse the upgrade, and while it is open and nothing that decides its content has changed: your
+default branch, both Blood versions, the version of blood-transfuse, `project` and `verify`. The run's page says why and names
+the pull request. A run that you start under **Actions → Blood upgrade → Run workflow** always does everything. **Re-run jobs** on
+a scheduled run doesn't: that still counts as scheduled. A scheduled run also does everything when the last result was not
+complete, such as after a timeout or a failed download of packages, or when it can't look up the pull request.
+After such an incomplete result, scheduled runs stay full ones until the pull request is next updated, even when a later run is
+complete but finds nothing new to write.
 
 - **To refuse an upgrade**, close its pull request and keep the branch. The next Blood version gets a new pull request.
 - **To get a new pull request** for the same version, delete the branch `blood-transfuse/upgrade`. The next run starts over.
@@ -88,11 +99,22 @@ neither the upgrade, its result nor your default branch changes, it leaves the p
 
 | Job | Runs your code | Permissions |
 |---|---|---|
-| `upgrade` | yes | `contents: read` |
+| `upgrade` | yes | `contents: read`, and `pull-requests: read` to see if a scheduled run can be skipped |
 | `publish` | never | `contents: write` for its branch, `pull-requests: write` for the pull request |
+
+In `upgrade`, blood-transfuse gives the token only to its step that looks up the pull request, before any of your code runs. In a
+private repository that takes `pull-requests: read`. Without it, every scheduled run just does everything. The checkout step uses
+the token too, but doesn't keep it, because the example sets `persist-credentials: false`.
 
 `publish` gets only the patch and the report, and trusts neither. It refuses the whole patch if a file in it is outside the
 project, in `.git` or `.github`, a link or a submodule.
+
+**Already set it up?** Your workflow file is your own copy, so it doesn't change with a new version. To skip the `publish` job when
+the project is up to date, copy the new [example](examples/blood-transfuse.yml) again and put your own changes back. It adds
+`outputs` to the `upgrade` job and an `if` to `publish`. It takes release 0.4.0 or newer: with an older one there is no status,
+and `publish` runs each time, as before. The new example also gives `upgrade` the permission `pull-requests: read`, and skips
+`publish` after a run that was skipped itself. No run is skipped for an open pull request from an older version until the
+pull request is updated.
 
 **Your other workflows wait for you.** For a pull request made with the default token, GitHub creates the `pull_request` runs
 but holds them until someone with write access clicks **Approve workflows to run**. Workflows for pushes and other events
@@ -101,7 +123,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 `BLOOD_TRANSFUSE_TOKEN`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.4.0
         with:
           results: ${{ runner.temp }}/results
           token: ${{ secrets.BLOOD_TRANSFUSE_TOKEN }}
@@ -110,12 +132,12 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 **If the project is in a subfolder**, give both actions the same `project`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.3.0
+      - uses: jramirez-codes/blood-transfuse@v0.4.0
         id: engine
         with:
           project: my/project
       # and in the publish job
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.0
+      - uses: jramirez-codes/blood-transfuse/publish@v0.4.0
         with:
           project: my/project
           results: ${{ runner.temp }}/results
@@ -127,7 +149,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 Give the first action your own commands with `verify`, one per line:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.3.0
+      - uses: jramirez-codes/blood-transfuse@v0.4.0
         id: engine
         with:
           verify: |
@@ -148,7 +170,7 @@ failures are sorted like the others. `blood` is the compiler being tested, also 
 - **Put no secrets in them.** The commands, and the output of one that fails, are shown in the pull request and the results.
 - They get the same small environment without tokens as the `blood` commands, and run only in the read-only `upgrade` job, never
   in `publish`.
-- Each one adds up to 2 times `timeout` to the job: raise the job's `timeout-minutes` [to match](#inputs).
+- Each one adds up to 2 times `timeout` to the job: raise the job's `timeout-minutes` [to match](#time-limits).
 
 #### Without a toolchain pin
 
@@ -163,8 +185,22 @@ upgrade. A pin saves you that.
 | `from`, `to` | engine | the pin, and the latest stable release |
 | `timeout` | engine | 900 seconds for each `blood` or `verify` command |
 | `verify` | engine | none: [your own commands](#your-own-commands), one per line |
+| `token` | engine | the workflow's own token. It only reads the bot's branch and pull requests, so never give it one that can write |
 | `results` | publish | none, it is required |
 | `token` | publish | the workflow's own token |
+
+#### Outputs
+
+The first action has two outputs:
+
+| Output | Value |
+|---|---|
+| `results` | the folder with the results |
+| `status` | the [status](#run-it): `up_to_date`, `clean`, `clean_with_advice`, `needs_work` or `unchanged`. Empty when it is not known |
+
+The example skips `publish` only for `up_to_date` and `unchanged`. With an empty status it runs, and checks the results itself as always.
+
+#### Time limits
 
 An upgrade runs 9 `blood` commands, each with this limit. Adding missing dependency entries takes more runs, which together
 get the time of one command. That is at most 10 times `timeout`, or 150 minutes by default, and the `upgrade` job's
@@ -173,11 +209,17 @@ get the time of one command. That is at most 10 times `timeout`, or 150 minutes 
 default: with two of them, set `timeout-minutes: 220`. With a higher `timeout`, also raise `timeout-minutes`: a job that GitHub stops
 leaves no report.
 
+To choose a `timeout`, start from the times in the pull request, or `duration_ms` in `report.json`, and set it to several times
+the longest one. Some runs are listed in neither, and need that room: adding missing dependency entries takes several checks
+and updates, which together must fit in one `timeout`, or the remaining entries are left to do by hand. Renewing a stale
+`package.lock` must fit in one `timeout` together with the first `blood pkg fetch`, whose time is only in `report.json`.
+
 ### Limits
 
 - One project per repository, on github.com, and only from the default branch.
 - Linux runners on x86_64 or arm64 with Ubuntu 24.04 or newer. GitHub's own have all it needs. A self-hosted one needs `git`,
-  `curl` and Clang 16 or newer for `upgrade`, and `git`, `curl`, `gh` and `prlimit` for `publish`.
+  `curl` and Clang 16 or newer for `upgrade`, and `git`, `curl`, `gh` and `prlimit` for `publish`. `upgrade` also uses `gh` to see
+  if a scheduled run can be skipped: without it, the full run goes ahead.
 - If your repository or organization only allows chosen actions, allow `jramirez-codes/blood-transfuse**@*` and
   `actions/*`.
 - Submodules are empty in the copy that it upgrades, so a project that needs them to build can't be judged.
@@ -189,7 +231,7 @@ leaves no report.
 - Where GitHub doesn't support drafts, the pull request only says that it needs work.
 - When GitHub refuses to turn a pull request into a draft for another reason, the text says that it needs work, and each run
   tries again. When GitHub gives no answer, nothing is pushed.
-- Without changes there is no pull request, even when something needs work: the run's results say what.
+- Without changes there is no pull request, even when something needs work: the run's page says what.
 - An open pull request stays as it is when the project is already up to date or the new patch is empty.
 - `publish` only accepts a patch in the form that the engine writes, with one entry for each file and without copies or
   renames. A moved file is one deleted and one new file.
@@ -247,7 +289,7 @@ Each run first removes the results of the last one. It stops if `--out` has file
 written itself, or that Git tracks.
 
 It exits with 0 when it finished, 1 when it failed itself and 2 for wrong usage. When it finished, `status` in `report.json`
-is one of these:
+is one of these, and the last line it prints is `status: ` and the same word:
 
 | Status | Meaning | Pull request |
 |---|---|---|
@@ -255,12 +297,29 @@ is one of these:
 | `clean` | every step worked, check, tests and your own commands pass, nothing is left to do | ready |
 | `clean_with_advice` | the same, and there is advice to read | ready |
 | `needs_work` | something failed, was not judged or is left to do by hand | draft |
+| `unchanged` | only from `preflight`: nothing was run, because it would repeat an upgrade that is published or was refused | stays as it is |
 
 The project's code and tests run on your machine, without your environment variables but not in a sandbox.
-`blood-transfuse publish [PROJECT_DIR] [--results DIR]` is the second job's command, see `blood-transfuse --help`.
+`blood-transfuse publish [PROJECT_DIR] [--results DIR]` is the second job's command. `blood-transfuse preflight`, with the options
+of an upgrade, is what finds out if a scheduled run can be skipped. See `blood-transfuse --help`.
 
+It downloads the old and the new compiler at the same time. If one download fails, it installs neither.
 A compiler that is already in the `--toolchains` folder is used without checking it again. The project's code runs as the
 same user and could have changed it, so don't keep that folder between projects you don't trust.
+
+### Programs it starts
+
+blood-transfuse has to start other programs. Each is started from an argument list, never through a shell, and with a time limit:
+
+| Program | For |
+|---|---|
+| `blood` | the old and the new compiler, which also build and run your project's tests |
+| [your own commands](#your-own-commands) | only what you give with `verify` |
+| `git` | the copy of your project, the patch and the bot's branch |
+| `curl` | finding and downloading Blood releases, over HTTPS only |
+| `gh` | the bot's pull request, only in `preflight` and `publish` |
+| `prlimit` | the memory limit of `git apply`, only in `publish` |
+| `chmod` | making its own temporary folder deletable |
 
 ### Missing dependency entries
 
