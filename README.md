@@ -284,6 +284,7 @@ is one of these, and the last line it prints is `status: ` and the same word:
 The project's code and tests run on your machine, without your environment variables but not in a sandbox.
 `blood-transfuse publish [PROJECT_DIR] [--results DIR]` is the second job's command, see `blood-transfuse --help`.
 
+It downloads the old and the new compiler at the same time. If one download fails, it installs neither.
 A compiler that is already in the `--toolchains` folder is used without checking it again. The project's code runs as the
 same user and could have changed it, so don't keep that folder between projects you don't trust.
 
