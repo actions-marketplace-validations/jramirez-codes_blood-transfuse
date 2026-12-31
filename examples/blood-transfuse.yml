@@ -1,5 +1,5 @@
 # Copy to .github/workflows/blood-transfuse.yml
-# To pin a release, replace @v0.3.1 in both places with its commit SHA
+# To pin a release, replace @v0.4.0 in both places with its commit SHA
 name: Blood upgrade
 on:
   schedule:
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jramirez-codes/blood-transfuse@v0.3.1
+      - uses: jramirez-codes/blood-transfuse@v0.4.0
         id: engine
         # Your own commands, run after blood check and blood test, before and after the upgrade. No shell runs them.
         # They only run in this job, which can't write to the repository
@@ -59,6 +59,6 @@ jobs:
         with:
           name: blood-transfuse
           path: ${{ runner.temp }}/results
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.1
+      - uses: jramirez-codes/blood-transfuse/publish@v0.4.0
         with:
           results: ${{ runner.temp }}/results

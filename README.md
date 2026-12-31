@@ -111,7 +111,7 @@ project, in `.git` or `.github`, a link or a submodule.
 
 **Already set it up?** Your workflow file is your own copy, so it doesn't change with a new version. To skip the `publish` job when
 the project is up to date, copy the new [example](examples/blood-transfuse.yml) again and put your own changes back. It adds
-`outputs` to the `upgrade` job and an `if` to `publish`. It takes a release newer than 0.3.1: with an older one there is no status,
+`outputs` to the `upgrade` job and an `if` to `publish`. It takes release 0.4.0 or newer: with an older one there is no status,
 and `publish` runs each time, as before. The new example also gives `upgrade` the permission `pull-requests: read`, and skips
 `publish` after a run that was skipped itself. No run is skipped for an open pull request from an older version until the
 pull request is updated.
@@ -123,7 +123,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 `BLOOD_TRANSFUSE_TOKEN`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.1
+      - uses: jramirez-codes/blood-transfuse/publish@v0.4.0
         with:
           results: ${{ runner.temp }}/results
           token: ${{ secrets.BLOOD_TRANSFUSE_TOKEN }}
@@ -132,12 +132,12 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 **If the project is in a subfolder**, give both actions the same `project`:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.3.1
+      - uses: jramirez-codes/blood-transfuse@v0.4.0
         id: engine
         with:
           project: my/project
       # and in the publish job
-      - uses: jramirez-codes/blood-transfuse/publish@v0.3.1
+      - uses: jramirez-codes/blood-transfuse/publish@v0.4.0
         with:
           project: my/project
           results: ${{ runner.temp }}/results
@@ -149,7 +149,7 @@ access to contents and pull requests. Save it under **Settings → Secrets and v
 Give the first action your own commands with `verify`, one per line:
 
 ```yaml
-      - uses: jramirez-codes/blood-transfuse@v0.3.1
+      - uses: jramirez-codes/blood-transfuse@v0.4.0
         id: engine
         with:
           verify: |
