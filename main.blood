@@ -1,7 +1,7 @@
 namespace transfuse
 
 pub fn version_line() -> str {
-    "blood-transfuse 0.3.1\n"
+    "blood-transfuse 0.4.0\n"
 }
 
 /// `status` as in report.json. `action.yml` passes on only the words that it lists itself.
@@ -68,5 +68,5 @@ pub fn main() -> u8 {
 }
 
 test "names itself" {
-    assert version_line() == "blood-transfuse 0.3.1\n"
+    assert version_line() == "blood-transfuse 0.4.0\n"
 }
